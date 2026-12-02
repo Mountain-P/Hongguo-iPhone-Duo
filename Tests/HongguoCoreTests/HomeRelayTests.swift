@@ -36,6 +36,28 @@ private actor LookupLog {
 }
 
 struct HomeRelayTests {
+    @Test func relayEpisodeLookupKeepsWebsiteLinksAndOriginalEpisodeNumbers() async throws {
+        let transport = RelayHTTP(body: #"{"id":"100","title":"家中片庫","episodes":[{"id":"295","number":95},{"id":"220","number":20}]}"#)
+        let home = HomeRelayService(configuration: try .init(baseURL: "https://relay.example.com"), transport: transport)
+        let publicDetail = SeriesDetail(series: .init(id: "100", title: "官網劇名"), episodes: [],
+                                        websiteEpisodes: [], reportedEpisodeCount: 99)
+        let combined = try await home.relayEpisodes(seriesID: "100", keeping: publicDetail)
+        #expect(combined.series == publicDetail.series)
+        #expect(combined.websiteEpisodes == [] && combined.reportedEpisodeCount == 99)
+        #expect(combined.episodes.map(\.number) == [20, 95])
+        #expect(await transport.requests.map { $0.url?.path } == ["/api/series/100"])
+    }
+
+    @Test(arguments: [
+        #"{"id":"999","title":"同名劇","episodes":[{"id":"220","number":20}]}"#,
+        #"{"id":"100","title":"家中片庫","episodes":[{"id":"220"}]}"#,
+        #"{"id":"100","title":"家中片庫","episodes":[{"id":"220","number":20},{"id":"221","number":20}]}"#
+    ])
+    func relayEpisodeLookupRejectsAmbiguousBindings(_ body: String) async throws {
+        let home = HomeRelayService(configuration: try .init(baseURL: "https://relay.example.com"), transport: RelayHTTP(body: body))
+        await #expect(throws: CatalogError.malformedResponse) { try await home.relayEpisodes(seriesID: "100", keeping: nil) }
+    }
+
     @Test(arguments: [true, false])
     func diagnosticsRecordEachRouteForTheSameLookup(fails: Bool) async throws {
         let log = LookupLog()

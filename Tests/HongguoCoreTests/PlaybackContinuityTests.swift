@@ -61,6 +61,51 @@ struct PlaybackContinuityTests {
         #expect(evaluate(14, waiting: true) == .stalled)
     }
 
+    @Test func waitingWithBufferedPlaybackDoesNotPrepareAReplacementAndCannotPrimeALaterStall() {
+        var policy = PlaybackContinuityPolicy()
+        func sample(_ time: Double, ahead: Double) -> PlaybackContinuityPolicy.Reason? {
+            policy.update(now: time, eligible: true, terminal: false, waiting: true,
+                          bufferedWallSeconds: ahead, requiredBytesPerSecond: 500_000, transfer: .init())
+        }
+        #expect(sample(0, ahead: 20) == nil)
+        #expect(sample(3, ahead: 20) == nil)
+        #expect(sample(4, ahead: 1) == nil)
+        #expect(sample(6.9, ahead: 1) == nil)
+        #expect(sample(7, ahead: 1) == .stalled)
+    }
+
+    @Test func suspendingObservationsDiscardsTheOldDeficitAndPreservesTheLastPreparationCooldown() {
+        var policy = PlaybackContinuityPolicy()
+        func sample(_ time: Double) -> PlaybackContinuityPolicy.Reason? {
+            policy.update(now: time, eligible: true, terminal: false, waiting: true,
+                          bufferedWallSeconds: 1, requiredBytesPerSecond: 500_000, transfer: .init())
+        }
+        #expect(sample(0) == nil)
+        #expect(sample(2.9) == nil)
+        policy.suspendObservation()
+        #expect(sample(60) == nil)
+        #expect(sample(63) == .stalled)
+        policy.suspendObservation()
+        #expect(sample(65) == nil)
+        #expect(sample(68) == nil)
+        #expect(sample(83) == .stalled)
+    }
+
+    @Test func preparedRecoveryRechecksTheActualReserveBeforeReplacingACurrentItem() {
+        func action(_ ahead: Double, terminal: Bool = false, waiting: Bool = true, toEnd: Bool = false)
+            -> PlaybackContinuityPolicy.PreparedAction {
+            PlaybackContinuityPolicy.preparedAction(terminal: terminal, waiting: waiting,
+                                                   bufferedWallSeconds: ahead, bufferedToEnd: toEnd)
+        }
+        #expect(action(16) == .discard)
+        #expect(action(13) == .keep)
+        #expect(action(4) == .adopt)
+        #expect(action(4, waiting: false) == .keep)
+        #expect(action(2, waiting: false) == .adopt)
+        #expect(action(16, terminal: true) == .keep)
+        #expect(action(1, terminal: true, toEnd: true) == .discard)
+    }
+
     @Test func boundedForegroundRetriesDeferSpeculationAndConfirmedTerminalFailureRemainsImmediate() {
         var transfer = PlaybackTransferSnapshot(failures: 1)
         var policy = PlaybackContinuityPolicy()

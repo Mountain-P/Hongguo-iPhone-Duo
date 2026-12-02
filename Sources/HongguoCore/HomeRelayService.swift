@@ -35,6 +35,19 @@ public struct HomeRelayService: CatalogService {
     public func detail(id: String) async throws -> SeriesDetail {
         try await (usesServerLibrary ? relay as any CatalogService : direct).detail(id: id)
     }
+    /// Explicitly ask the configured relay for this series without changing the user's catalogue.
+    public func relayEpisodes(seriesID: String, keeping website: SeriesDetail?) async throws -> SeriesDetail {
+        if let website, website.series.id != seriesID { throw CatalogError.episodeMismatch }
+        var returned = try await relay.detail(id: seriesID, requireExplicitNumbers: true)
+        try Task.checkCancellation()
+        guard let selection = try? EpisodeSelection(seriesID: seriesID, episodes: returned.episodes) else {
+            throw CatalogError.malformedResponse
+        }
+        if let website { returned = website }
+        returned.episodes = selection.episodes
+        return returned
+    }
+
     public func playback(seriesID: String, episodeID: String, fresh: Bool) async throws -> PlaybackSource {
         try Task.checkCancellation()
         if let offlinePlayback {

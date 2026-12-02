@@ -293,47 +293,59 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         return true
     }
 
+    private var canInspectPlaybackContinuity: Bool {
+        !isPreview && sceneActive && hasStarted && !isLoading && !isSeeking && !reachedEnd
+            && playbackSpeed.wantsPlayback && errorMessage == nil && !isSwitchingQuality
+            && PlaybackNetworkAvailability.shared.isAvailable
+    }
+
     /// Inspect while playback still has data, rather than discovering a retired
     /// range session only after AVPlayer has drained its buffer.
     private func inspectPlaybackContinuity() {
-        let eligible = !isPreview && sceneActive && hasStarted && !isLoading && !isSeeking && !reachedEnd
-            && playbackSpeed.wantsPlayback && errorMessage == nil && !isSwitchingQuality
-            && PlaybackNetworkAvailability.shared.isAvailable
+        let eligible = canInspectPlaybackContinuity
         updateLoaderReadAheadEligibility()
         let buffer = bufferedSeconds(at: resumePosition)
         let wall = buffer / Double(effectiveSpeed)
         PlaybackNetworkPriority.shared.update(owner: networkPriorityOwner,
             constrained: eligible && wall < min(12, max(0, duration - resumePosition) / Double(effectiveSpeed)))
         progressiveLoader?.updatePlaybackBuffer(mediaSeconds: buffer, rate: effectiveSpeed)
-        guard eligible, let loader = progressiveLoader, let episode = currentEpisode else { return }
-        // A temporary slowdown may clear while the replacement is preparing.
-        // Do not replace a now-healthy item later just because it approaches EOF.
-        let remaining = max(0, duration - resumePosition)
-        if recoveryPreparation != nil, !isBuffering,
-           (duration > 0 && buffer >= remaining || (!recoveryIsTerminal && wall >= 15)) {
-            cancelRecoveryPreparation()
-            updateLoaderReadAheadEligibility()
+        guard eligible, let loader = progressiveLoader, let episode = currentEpisode else {
+            continuityPolicy.suspendObservation()
             return
         }
-        if recoveryPrepared, wall <= 2 || isBuffering {
-            adoptRecoveryPreparation()
+        if recoveryPreparation != nil {
+            let remaining = max(0, duration - resumePosition)
+            switch PlaybackContinuityPolicy.preparedAction(terminal: recoveryIsTerminal, waiting: isBuffering,
+                bufferedWallSeconds: wall, bufferedToEnd: duration > 0 && buffer >= remaining) {
+            case .discard:
+                cancelRecoveryPreparation()
+                updateLoaderReadAheadEligibility()
+            case .adopt:
+                if recoveryPrepared { adoptRecoveryPreparation() }
+            case .keep: break
+            }
             return
         }
-        guard recoveryPreparation == nil, continuityInspection == nil, stallRecovery.canPrepareRecovery else { return }
+        guard continuityInspection == nil, stallRecovery.canPrepareRecovery else { return }
         let requestGeneration = generation
         continuityInspection = Task { @MainActor [weak self] in
             let blocked = await loader.unrecoverableTerminalError()
             let terminal = await loader.recoverableTerminalError() != nil
             guard let self, !Task.isCancelled, self.generation == requestGeneration else { return }
             self.continuityInspection = nil
+            guard self.canInspectPlaybackContinuity else {
+                self.continuityPolicy.suspendObservation()
+                return
+            }
             if let blocked {
                 self.handleFailure(generation: requestGeneration, error: blocked)
                 return
             }
-            let needed = self.duration > 0 ? Double(loader.totalLength) / self.duration * Double(self.effectiveSpeed) : 0
+            let rate = Double(self.effectiveSpeed)
+            let needed = self.duration > 0 ? Double(loader.totalLength) / self.duration * rate : 0
+            let currentWall = self.bufferedSeconds(at: self.resumePosition) / rate
             guard let reason = self.continuityPolicy.update(now: ProcessInfo.processInfo.systemUptime,
-                eligible: self.sceneActive && self.playbackSpeed.wantsPlayback && !self.isSeeking && !self.isLoading,
-                terminal: terminal, waiting: self.isBuffering, bufferedWallSeconds: wall,
+                eligible: true, terminal: terminal, waiting: self.isBuffering, bufferedWallSeconds: currentWall,
                 requiredBytesPerSecond: needed, transfer: loader.transferSnapshot) else { return }
             self.prepareRecovery(episode: episode, reason: reason)
         }
@@ -1201,12 +1213,11 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     }
 
     private func bufferedSeconds(at position: Double) -> Double {
-        player.currentItem?.loadedTimeRanges.reduce(0.0) { best, value in
+        let ranges: [PlaybackBufferedRange] = player.currentItem?.loadedTimeRanges.map { value in
             let range = value.timeRangeValue
-            let start = range.start.seconds, end = CMTimeRangeGetEnd(range).seconds
-            guard start.isFinite, end.isFinite, start <= position + 0.25, end > position else { return best }
-            return max(best, end - position)
-        } ?? 0
+            return PlaybackBufferedRange(start: range.start.seconds, end: CMTimeRangeGetEnd(range).seconds)
+        } ?? []
+        return PlaybackBufferedRanges.contiguousSeconds(at: position, in: ranges)
     }
 
     private func updateNextEpisodePrefetch() {
@@ -1226,6 +1237,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
             let service = service, seriesID = series.id, prefetcher = nextPrefetcher, rate = effectiveSpeed
             let currentID = currentEpisode.id
             traceHealth("next opening preparation started")
+            traceNextOpeningWindow("start")
             nextPrefetchTask = Task(priority: .utility) { [weak self] in
                 do {
                     try await prefetcher.prepare(seriesID: seriesID, episodeID: episodeID, service: service,
@@ -1243,7 +1255,21 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         }
     }
 
-    private func cancelNextEpisodePrefetch() {
+    private func traceNextOpeningWindow(_ event: String) {
+        #if DEBUG
+        guard ProcessInfo.processInfo.arguments.contains("-playback-health-diagnostics") else { return }
+        let ranges = player.currentItem?.loadedTimeRanges.suffix(3).map { value in
+            let range = value.timeRangeValue
+            return String(format: "%.6f–%.6f", range.start.seconds, CMTimeRangeGetEnd(range).seconds)
+        }.joined(separator: ",") ?? ""
+        traceHealth(String(format: "next opening window %@ elapsed=%.6f live=%.6f duration=%.6f ahead=%.6f playing=%d waiting=%d allowed=%d recovery=%d ranges=%@",
+            event, elapsed, player.currentTime().seconds, duration, bufferedSeconds(at: elapsed), isPlaying,
+            isBuffering, prefetchNetworkAllowed, recoveryPreparation != nil, ranges))
+        #endif
+    }
+
+    private func cancelNextEpisodePrefetch(caller: String = #function) {
+        if nextPrefetchTask != nil { traceNextOpeningWindow("stop \(caller)") }
         nextPrefetchState.suspend()
         nextPrefetchToken = UUID()
         nextPrefetchTask?.cancel()

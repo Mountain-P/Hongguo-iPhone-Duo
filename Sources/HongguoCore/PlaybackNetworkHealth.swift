@@ -120,9 +120,23 @@ public final class PlaybackNetworkPriority: @unchecked Sendable {
 /// Wall-clock thresholds are independent of 1x/2x media time. One instance per item.
 public struct PlaybackContinuityPolicy: Sendable {
     public enum Reason: Sendable { case terminal, stalled, slow }
+    public enum PreparedAction: Sendable { case keep, discard, adopt }
+
+    private static let lowBufferSeconds = 12.0
     private var poorSince: Double?
     private var lastPreparation: Double?
     public init() {}
+    /// Time spent paused, seeking or outside the foreground cannot establish a sustained deficit.
+    /// Keep the per-item cooldown even when there are no loader observations to deliver.
+    public mutating func suspendObservation() { poorSince = nil }
+
+    public static func preparedAction(terminal: Bool, waiting: Bool, bufferedWallSeconds: Double,
+                                      bufferedToEnd: Bool) -> PreparedAction {
+        if bufferedToEnd || (!terminal && bufferedWallSeconds >= 15) { return .discard }
+        if bufferedWallSeconds <= 2 || (waiting && bufferedWallSeconds < lowBufferSeconds) { return .adopt }
+        return .keep
+    }
+
     public mutating func update(now: Double, eligible: Bool, terminal: Bool, waiting: Bool,
                                 bufferedWallSeconds: Double, requiredBytesPerSecond: Double,
                                 transfer: PlaybackTransferSnapshot) -> Reason? {
@@ -132,7 +146,9 @@ public struct PlaybackContinuityPolicy: Sendable {
         if transfer.isRetryingForegroundRead && !terminal { poorSince = nil; return nil }
         let slow = transfer.activeRanges > 0 && transfer.completedRanges >= 3 && requiredBytesPerSecond > 0
             && transfer.bytesPerSecond < requiredBytesPerSecond * 1.15
-        let poor = waiting || (bufferedWallSeconds < 12 && (slow || transfer.idleSeconds >= 3 || transfer.failures > 0))
+        // AVPlayer can report waiting while evaluating a sufficiently buffered item.
+        // Its separate no-progress watchdog still runs if playback actually stops.
+        let poor = bufferedWallSeconds < Self.lowBufferSeconds && (waiting || slow || transfer.idleSeconds >= 3 || transfer.failures > 0)
         if !poor && !terminal { poorSince = nil; return nil }
         if poorSince == nil { poorSince = now }
         guard lastPreparation.map({ now - $0 >= 20 }) ?? true else { return nil }

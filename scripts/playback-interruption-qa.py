@@ -105,6 +105,7 @@ class RelayFaultProxy(http.server.ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.first_media_paths = set()
         self.first_play_path = None
+        self.first_lookup_time = None
         self.prefetch_failed = False
         self.prefetch_retried = False
         self.next_lookups = []
@@ -154,9 +155,10 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
             with proxy.lock:
                 if proxy.first_play_path is None:
                     proxy.first_play_path = endpoint.path
+                    proxy.first_lookup_time = started
                 next_episode = proxy.first_play_path != endpoint.path
                 if next_episode:
-                    proxy.next_lookups.append(time.monotonic())
+                    proxy.next_lookups.append(started)
                 inject = proxy.inject_prefetch and next_episode and not proxy.prefetch_failed
                 if inject:
                     proxy.prefetch_failed = True
@@ -176,7 +178,9 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
         cls = http.client.HTTPSConnection if target.scheme == 'https' else http.client.HTTPConnection
         conn = cls(target.hostname, target.port, timeout=25)
         try:
-            headers = {k: self.headers[k] for k in ('Authorization','Range','If-Range','Accept-Encoding') if k in self.headers}
+            headers = {k: self.headers[k] for k in ('Authorization','Range','If-Range') if k in self.headers}
+            # The fault proxy reads the JSON itself and verifies media byte ranges.
+            headers['Accept-Encoding'] = 'identity'
             conn.request(self.command, target.path.rstrip('/') + self.path, headers=headers)
             response = conn.getresponse()
             self.send_response(response.status)
@@ -333,9 +337,10 @@ def main():
                     adopted = 'PlaybackHealth prefetched opening adopted' in player_log
                     times = list(proxy.next_lookups)
                     retry_seconds = times[1] - times[0] if len(times) >= 2 else -1
+                    first_next_seconds = times[0] - proxy.first_lookup_time if times and proxy.first_lookup_time is not None else -1
                     transport += (f' nextLookup503={int(proxy.prefetch_failed)} nextLookupRetried={int(proxy.prefetch_retried)}'
                                   f' nextOpeningAdopted={int(adopted)} nextLookupCount={len(times)}'
-                                  f' nextLookupRetrySeconds={retry_seconds:.2f}')
+                                  f' firstNextLookupAtSeconds={first_next_seconds:.2f} nextLookupRetrySeconds={retry_seconds:.2f}')
                     recovered = recovered and proxy.prefetch_failed and proxy.prefetch_retried and adopted
                 (output/(args.case+'-result.txt')).write_text('\n'.join(line for line in logs.splitlines() if line.startswith('CONTINUITY '))+'\n'+transport+'\n')
                 print((output/(args.case+'-result.txt')).read_text(),flush=True)

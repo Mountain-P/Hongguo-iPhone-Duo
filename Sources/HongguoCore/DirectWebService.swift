@@ -37,12 +37,12 @@ public struct DirectWebService: CatalogService {
     public func detail(id: String) async throws -> SeriesDetail {
         try validateID(id)
         do {
-            return try WebsiteParser.detail(html: html(await get("player/\(id)")), seriesID: id)
+            return try WebsiteParser.detail(html: html(await get("detail", query: [.init(name: "series_id", value: id)])), seriesID: id)
         } catch is CancellationError { throw CancellationError() }
         catch {
             try Task.checkCancellation()
-            // The website sometimes serves a healthy detail page while its player edge is unavailable.
-            return try WebsiteParser.detail(html: html(await get("detail", query: [.init(name: "series_id", value: id)])), seriesID: id)
+            // Older numeric catalogues can also be available on the player page.
+            return try WebsiteParser.detail(html: html(await get("player/\(id)")), seriesID: id)
         }
     }
 
@@ -152,15 +152,15 @@ public enum WebsiteParser {
             return SeriesDetail(series: series, episodes: [], discovery: discovery, websiteEpisodes: [], reportedEpisodeCount: reported)
         }
         if ids.first?.hasPrefix("v1_") == true {
-            let entries = try raw.enumerated().map { offset, value in
-                guard let token = value as? String, let episode = WebsiteEpisode(token: token, number: offset + 1) else { throw CatalogError.malformedResponse }
-                return episode
+            guard let tokens = raw as? [String], tokens.allSatisfy(WebsiteEpisode.isValidToken),
+                  payload["episode_cnt"] == nil || (tokens.count...5000).contains(reported ?? -1),
+                  payload["accessible_episode_cnt"] == nil || (0...5000).contains(accessible ?? -1) else {
+                throw CatalogError.malformedResponse
             }
-            guard payload["episode_cnt"] == nil || (entries.count...5000).contains(reported ?? -1),
-                  payload["accessible_episode_cnt"] == nil || (0...5000).contains(accessible ?? -1) else { throw CatalogError.malformedResponse }
+            let entries = PublicEpisodeLinks.listed(in: html, seriesID: seriesID, tokens: Set(tokens),
+                                                    total: reported ?? 5000, limit: accessible ?? tokens.count)
             return SeriesDetail(series: series, episodes: [], discovery: discovery,
-                                websiteEpisodes: Array(entries.prefix(min(accessible ?? entries.count, entries.count))),
-                                reportedEpisodeCount: reported)
+                                websiteEpisodes: entries, reportedEpisodeCount: reported)
         }
 
         try ids.forEach(validateID)

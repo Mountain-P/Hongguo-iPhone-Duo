@@ -189,6 +189,17 @@ struct PlaybackHealthTests {
         #expect(result[1].endFraction(duration: 100) == 0.3)
     }
 
+    @Test func contiguousPlaybackReserveJoinsTouchingAndOverlappingRangesButNeverCrossesAHole() {
+        let ranges: [PlaybackBufferedRange] = [
+            .init(start: 47, end: 70), .init(start: 39, end: 41), .init(start: 41, end: 50),
+            .init(start: 70.1, end: 95), .init(start: .nan, end: 120), .init(start: 5, end: .infinity)
+        ]
+        #expect(PlaybackBufferedRanges.contiguousSeconds(at: 40, in: ranges) == 30)
+        #expect(PlaybackBufferedRanges.contiguousSeconds(at: 70.05, in: ranges) == 0)
+        #expect(PlaybackBufferedRanges.contiguousSeconds(at: 80, in: ranges) == 15)
+        #expect(PlaybackBufferedRanges.contiguousSeconds(at: .nan, in: ranges) == 0)
+    }
+
     @Test func invalidRangesAndDurationsNeverPaintInvalidGeometry() {
         let bad: [PlaybackBufferedRange] = [
             .init(start: .nan, end: 5), .init(start: 0, end: .infinity),

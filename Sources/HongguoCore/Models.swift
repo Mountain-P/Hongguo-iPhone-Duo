@@ -27,22 +27,40 @@ public struct Episode: Codable, Hashable, Identifiable, Sendable {
 
 /// A public website episode locator. It is never passed to the native playback service.
 public struct WebsiteEpisode: Codable, Hashable, Identifiable, Sendable {
-    public let token: String
+    public let token: String?
     public let number: Int
-    public var id: String { token }
+    private let pageSeriesID: String?
+    public var id: String { token ?? "series-\(pageSeriesID ?? "")" }
 
+    /// Preserves locators persisted by versions that only knew about a token and an ordinal.
     public init?(token: String, number: Int) {
-        guard (1...5000).contains(number), (4...512).contains(token.utf8.count), token.hasPrefix("v1_"),
-              token.utf8.dropFirst(3).allSatisfy({ byte in
-                  (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || byte == 45 || byte == 95
-              }) else { return nil }
+        self.init(token: token, number: number, pageSeriesID: nil)
+    }
+
+    init?(token: String?, number: Int, pageSeriesID: String?) {
+        guard (1...5000).contains(number) else { return nil }
+        if let pageSeriesID, (try? validateID(pageSeriesID)) == nil { return nil }
+        if let token {
+            guard Self.isValidToken(token) else { return nil }
+        } else if number != 1 || pageSeriesID == nil {
+            return nil
+        }
         self.token = token
         self.number = number
+        self.pageSeriesID = pageSeriesID
+    }
+
+    static func isValidToken(_ token: String) -> Bool {
+        (4...512).contains(token.utf8.count) && token.hasPrefix("v1_") &&
+            token.utf8.dropFirst(3).allSatisfy { byte in
+                (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || byte == 45 || byte == 95
+            }
     }
 
     public func url(seriesID: String) -> URL? {
-        guard let series = Self.seriesURL(seriesID: seriesID) else { return nil }
-        return number == 1 ? series : series.appendingPathComponent(token)
+        guard pageSeriesID == nil || pageSeriesID == seriesID, let series = Self.seriesURL(seriesID: seriesID) else { return nil }
+        guard let token, pageSeriesID != nil || number != 1 else { return series }
+        return series.appendingPathComponent(token)
     }
 
     public static func seriesURL(seriesID: String) -> URL? {
@@ -52,9 +70,10 @@ public struct WebsiteEpisode: Codable, Hashable, Identifiable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
-        let token = try fields.decode(String.self, forKey: .token)
+        let token = try fields.decodeIfPresent(String.self, forKey: .token)
         let number = try fields.decode(Int.self, forKey: .number)
-        guard let value = Self(token: token, number: number) else {
+        let series = try fields.decodeIfPresent(String.self, forKey: .pageSeriesID)
+        guard let value = Self(token: token, number: number, pageSeriesID: series) else {
             throw DecodingError.dataCorruptedError(forKey: .token, in: fields, debugDescription: "Invalid website episode")
         }
         self = value

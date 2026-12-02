@@ -107,13 +107,19 @@ public struct BridgeService: CatalogService {
     }
 
     public func detail(id: String) async throws -> SeriesDetail {
+        try await detail(id: id, requireExplicitNumbers: false)
+    }
+
+    func detail(id: String, requireExplicitNumbers: Bool) async throws -> SeriesDetail {
         try validateID(id)
         let data = try await get("api/series/\(id)")
         let series = try parseSeries(data)
         guard series.id == id, let rows = data["episodes"] as? [[String: Any]], !rows.isEmpty, rows.count <= 5000 else { throw CatalogError.malformedResponse }
         let episodes = try rows.enumerated().map { index, row in
             let id = string(row["id"]); try validateID(id)
-            let number = integer(row["number"]) ?? index + 1
+            let explicitNumber = integer(row["number"])
+            if requireExplicitNumbers && explicitNumber == nil { throw CatalogError.malformedResponse }
+            let number = explicitNumber ?? index + 1
             guard number > 0 else { throw CatalogError.malformedResponse }
             let available: Bool
             if let value = row["isAvailable"] {

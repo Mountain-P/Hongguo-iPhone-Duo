@@ -126,12 +126,15 @@ struct RecommendationDiscoveryServiceTests {
     }
 
     @Test func reloadingPageOneCancelsTheOldSideGenerationWithoutAcceptingItsLateItems() async throws {
-        let base = BaseProbe([1: page(1, ["1"], more: false)])
+        let base = BaseProbe([1: page(1, ["1"], more: true), 2: page(2, [], more: false)])
         let side = SideProbe()
         let service = RecommendationDiscoveryService(base: base, category: .comicDrama,
             ranking: { try await side.ranking($0) }, releases: { _ in Issue.record("Comic must not request new releases"); return discovery([]) })
         _ = try await service.home(page: 1)
         let stale = Task { try await service.home(page: 2) }
+        // Page one already starts the side worker. Its presence alone cannot prove
+        // that the page-two consumer has acquired this generation's operation.
+        try await wait { await base.homeRequests == [1, 2] }
         try await wait { await side.pendingCount == 1 }
         await base.set(page(1, ["2"], more: false))
         let refreshed = try await service.home(page: 1)
@@ -147,11 +150,14 @@ struct RecommendationDiscoveryServiceTests {
     }
 
     @Test func cancellingTheWaitingConsumerCancelsBothSupplementalWorkers() async throws {
-        let base = BaseProbe([1: page(1, ["1"], more: false)]), side = SideProbe()
+        let base = BaseProbe([1: page(1, ["1"], more: true), 2: page(2, [], more: false)]), side = SideProbe()
         let service = RecommendationDiscoveryService(base: base, category: .realDrama,
             ranking: { try await side.ranking($0) }, releases: { try await side.releases($0) })
         _ = try await service.home(page: 1)
         let next = Task { try await service.home(page: 2) }
+        // Exercise cancellation after home(page: 2) is running. Cancellation before
+        // it entered the actor would leave the independent page-one prefetch alive.
+        try await wait { await base.homeRequests == [1, 2] }
         try await wait { await side.pendingCount == 2 }
         next.cancel()
         await #expect(throws: CancellationError.self) { try await next.value }
@@ -159,7 +165,7 @@ struct RecommendationDiscoveryServiceTests {
         await side.releaseRank(ids: ["777"]); await side.releaseNew(ids: ["888"])
         let retry = try await service.home(page: 2)
         #expect(retry.items.isEmpty && !retry.hasMore)
-        #expect(await base.homeRequests == [1])
+        #expect(await base.homeRequests == [1, 2, 2])
     }
 
     @Test func badBasePageDoesNotAdvanceAndOutOfOrderPagesAreRejected() async throws {

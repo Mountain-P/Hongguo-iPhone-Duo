@@ -12,9 +12,11 @@ if [ "$platform_name" != "iphoneos" ]; then
     echo "必須使用 iPhone 實機版本；模擬器 App 不能打包成實機 IPA。" >&2
     exit 1
 fi
-staging_dir=$(mktemp -d /private/tmp/hongguo-ipa.XXXXXX)
-trap 'rm -rf "$staging_dir"' EXIT HUP INT TERM
-mkdir -p "$staging_dir/Payload" "$project_dir/dist"
+mkdir -p "$project_dir/dist"
+staging_dir=$(mktemp -d "$project_dir/dist/.hongguo-ipa.XXXXXX")
+trap 'rm -rf "$staging_dir"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir -p "$staging_dir/Payload"
 ditto --norsrc --noextattr --noqtn "$device_app" "$staging_dir/Payload/Hongguo.app"
 app_version=$(cat "$project_dir/VERSION")
 built_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$device_app/Info.plist")
@@ -23,6 +25,9 @@ if [ "$app_version" != "$built_version" ]; then
     exit 1
 fi
 ipa_path="$project_dir/dist/Hongguo-iPhone-$app_version-unsigned.ipa"
-ditto --norsrc --noextattr --noqtn -c -k --keepParent "$staging_dir/Payload" "$ipa_path"
+candidate="$staging_dir/candidate.ipa"
+ditto --norsrc --noextattr --noqtn -c -k --keepParent "$staging_dir/Payload" "$candidate"
+python3 "$project_dir/scripts/verify-ipa-resources.py" "$candidate"
+mv -f "$candidate" "$ipa_path"
 echo "$ipa_path"
 echo "此 IPA 尚未簽署，需以自己的開發者身分或側載工具簽署後安裝。"

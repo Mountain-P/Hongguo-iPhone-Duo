@@ -189,23 +189,107 @@ struct NativeCatalogTests {
     }
 
     @Test
+    func publicLinksUseVisibleNumbersAndPublishedPaths() throws {
+        let payload = try nativeCatalogueHTML(episodes: ["v1_one", "v1_eight", "v1_five"], accessible: 3, reported: 91)
+        let html = payload + """
+            <a href="/player/100">播放正片</a>
+            <a href="/player/999/v1_one">2</a>
+            <a href="https://elsewhere.example/player/100/v1_five">3</a>
+            <a href="/player/100/v1_five"><span>第 5 集</span></a>
+            <a href="/player/100/v1_one"><div>1</div></a>
+            <a href="https://hongguoduanju.com/player/100/v1_eight">8</a>
+            <a href="/player/100/v1_five">5</a>
+            <div>4</div>
+            """
+        for detail in [try WebsiteParser.detail(html: html, seriesID: "100"),
+                       try NativeCatalogParser.detail(html: html, seriesID: "100").detail] {
+            let episodes = try #require(detail.websiteEpisodes)
+            #expect(episodes.map(\.number) == [1, 5, 8])
+            #expect(episodes.map { $0.url(seriesID: "100")?.path } == [
+                "/player/100/v1_one", "/player/100/v1_five", "/player/100/v1_eight"
+            ])
+            #expect(episodes.allSatisfy { $0.url(seriesID: "999") == nil })
+            #expect(detail.episodes.isEmpty && detail.reportedEpisodeCount == 91)
+        }
+    }
+
+    @Test
+    func nullCharacterInAnUnrelatedAttributeDoesNotHideLaterEpisodes() throws {
+        let metadata = try nativeCatalogueHTML(episodes: ["v1_first", "v1_five"], accessible: 2, reported: 91)
+        let html = metadata + """
+            <img alt="avatar\u{0000}placeholder">
+            <a href="/player/100">1</a><a href="/player/100/v1_five">5</a>
+            """
+        let detail = try WebsiteParser.detail(html: html, seriesID: "100")
+        #expect(detail.websiteEpisodes?.map(\.number) == [1, 5])
+    }
+
+    @Test
+    func publicTokensWithoutEligibleAnchorsDoNotInventEpisodes() throws {
+        let payload = try nativeCatalogueHTML(episodes: ["v1_one", "v1_five"], accessible: 2, reported: 91)
+        for markup in ["", """
+            <!-- <a href="/player/100/v1_one">1</a> -->
+            <script>const text = '<a href="/player/100/v1_five">5</a>'</script>
+            <a data-href="/player/100/v1_one">1</a>
+            <a href="//elsewhere.example/player/100/v1_one">1</a>
+            <a href="/player/100/v1_%66ive">5</a>
+            <a href="/player/100/v1_unknown">5</a>
+            <a href="/player/100/v1_one" aria-disabled="true">1</a>
+            <a href="/player/100/v1_one">今天熱門 1</a>
+            <a href="/player/100/v1_one">100</a>
+            """] {
+            let detail = try WebsiteParser.detail(html: payload + markup, seriesID: "100")
+            #expect(detail.websiteEpisodes == [] && detail.episodes.isEmpty && detail.reportedEpisodeCount == 91)
+        }
+    }
+
+    @Test
+    func duplicateNumbersOrDestinationsCannotChooseTheWrongEpisode() throws {
+        let payload = try nativeCatalogueHTML(episodes: ["v1_a", "v1_b", "v1_c", "v1_d"], accessible: 4, reported: 8)
+        let html = payload + """
+            <a href="/player/100">1</a>
+            <a href="/player/100/v1_a">2</a><a href="/player/100/v1_b">2</a>
+            <a href="/player/100/v1_c">3</a><a href="/player/100/v1_c">4</a>
+            <a href="/player/100/v1_d">8</a><a href="/player/100/v1_d">8</a>
+            """
+        let episodes = try #require(WebsiteParser.detail(html: html, seriesID: "100").websiteEpisodes)
+        #expect(episodes.map(\.number) == [1, 8])
+        let persisted = try JSONDecoder().decode([WebsiteEpisode].self, from: JSONEncoder().encode(episodes))
+        #expect(persisted.map { $0.url(seriesID: "100")?.path } == ["/player/100", "/player/100/v1_d"])
+        #expect(persisted.allSatisfy { $0.url(seriesID: "999") == nil })
+
+        let legacy = try JSONDecoder().decode(WebsiteEpisode.self, from: Data(#"{"token":"v1_old","number":1}"#.utf8))
+        #expect(legacy.url(seriesID: "100")?.path == "/player/100")
+    }
+
+    @Test
+    func directWebRequestsTheEpisodeListingPageFirst() async throws {
+        let html = try nativeCatalogueHTML(episodes: ["v1_1"], accessible: 1, reported: 91, includePublicAnchors: true)
+        let transport = NativeCatalogueTransport(body: html)
+        let result = try await DirectWebService(transport: transport).detail(id: "100")
+        #expect(result.websiteEpisodes?.map(\.number) == [1])
+        let requests = await transport.requests
+        #expect(requests.count == 1 && requests.first?.url?.path == "/detail" && requests.first?.url?.query == "series_id=100")
+    }
+
+    @Test
     func websiteLocatorsStaySeparateFromNativeIDsAndAreLimitedToListedEntries() throws {
         let tokens = ["v1_aB-1", "v1_c2_d", "v1_E3"]
-        let html = try nativeCatalogueHTML(episodes: tokens, accessible: 2, reported: 91)
+        let html = try nativeCatalogueHTML(episodes: tokens, accessible: 2, reported: 91, includePublicAnchors: true)
         for detail in [try NativeCatalogParser.detail(html: html, seriesID: "100").detail,
                        try WebsiteParser.detail(html: html, seriesID: "100")] {
             #expect(detail.series.id == "100" && detail.reportedEpisodeCount == 91)
             #expect(detail.episodes.isEmpty)
             let listed = try #require(detail.websiteEpisodes)
             #expect(listed.map(\.number) == [1, 2])
-            #expect(listed.map(\.token) == Array(tokens.prefix(2)))
+            #expect(listed.map(\.token) == [nil, tokens[1]])
             #expect(listed.map { $0.url(seriesID: "100")?.absoluteString } == [
                 "https://hongguoduanju.com/player/100", "https://hongguoduanju.com/player/100/v1_c2_d"
             ])
             #expect(listed.first?.url(seriesID: "../malformed") == nil)
             #expect(try JSONDecoder().decode(SeriesDetail.self, from: JSONEncoder().encode(detail)) == detail)
         }
-        let onlyListed = try nativeCatalogueHTML(episodes: tokens, accessible: 10, reported: 91)
+        let onlyListed = try nativeCatalogueHTML(episodes: tokens, accessible: 10, reported: 91, includePublicAnchors: true)
         #expect(try WebsiteParser.detail(html: onlyListed, seriesID: "100").websiteEpisodes?.count == 3)
         let none = try nativeCatalogueHTML(episodes: [], accessible: 0, reported: 91)
         for detail in [try NativeCatalogParser.detail(html: none, seriesID: "100").detail,
@@ -219,7 +303,7 @@ struct NativeCatalogTests {
 
     @Test
     func websiteOnlyCatalogueCannotDispatchPublicTokensOrOldIDsToNativeResolver() async throws {
-        let transport = NativeCatalogueTransport(body: try nativeCatalogueHTML(episodes: ["v1_1", "v1_2"], accessible: 2, reported: 91))
+        let transport = NativeCatalogueTransport(body: try nativeCatalogueHTML(episodes: ["v1_1", "v1_2"], accessible: 2, reported: 91, includePublicAnchors: true))
         let recorder = NativePreparationRecorder()
         let service = NativeCatalogService(transport: transport) { episodeID, contentType, fresh in
             await recorder.prepare(episodeID: episodeID, contentType: contentType, fresh: fresh)
@@ -493,11 +577,16 @@ struct NativeCatalogTests {
 }
 
 private func nativeCatalogueHTML(seriesID: String = "100", episodes: [String] = ["200", "201", "202", "203"], accessible: Int = 1,
-                                 contentType: String? = nil, reported: Int? = nil) throws -> String {
+                                 contentType: String? = nil, reported: Int? = nil, includePublicAnchors: Bool = false) throws -> String {
     var detail: [String: Any] = ["series_id": seriesID, "series_name": "原生完整目錄", "episode_cnt": reported ?? episodes.count,
                                  "vid_list": episodes, "accessible_episode_cnt": accessible]
     if let contentType { detail["content_type"] = contentType }
     let payload: [String: Any] = ["loaderData": ["detail_page": ["isSuccess": true, "seriesDetail": detail]]]
     let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
-    return "<script>window._ROUTER_DATA = \(String(decoding: data, as: UTF8.self));</script>"
+    let metadata = "<script>window._ROUTER_DATA = \(String(decoding: data, as: UTF8.self));</script>"
+    guard includePublicAnchors else { return metadata }
+    return metadata + episodes.enumerated().map { index, token in
+        let page = index == 0 ? "/player/\(seriesID)" : "/player/\(seriesID)/\(token)"
+        return "<a href=\"\(page)\">\(index + 1)</a>"
+    }.joined()
 }
