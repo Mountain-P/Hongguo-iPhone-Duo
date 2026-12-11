@@ -924,7 +924,11 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
                     source = opening.source
                     relayPrefix = opening.relayPrefix
                     self?.traceHealth("prefetched opening adopted")
-                } else { source = try await lookup(service, fresh) }
+                } else {
+                    source = try await PlaybackTransferContext.$raceAlternates.withValue(true) {
+                        try await lookup(service, fresh)
+                    }
+                }
                 try Task.checkCancellation()
                 guard let self, self.generation == requestGeneration else { return }
                 self.configure(source: source, relayPrefix: relayPrefix, generation: requestGeneration)

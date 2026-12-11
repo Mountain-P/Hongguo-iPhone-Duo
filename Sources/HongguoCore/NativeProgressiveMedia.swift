@@ -98,7 +98,7 @@ public actor NativeProgressiveMedia {
             candidates.insert(preferred, at: 0)
             candidates.append(failed)
         }
-        if fresh, PlaybackTransferContext.raceAlternates, candidates.count > 1 {
+        if PlaybackTransferContext.raceAlternates, candidates.count > 1 {
             // Race at most two independently validated streams. Their bytes and
             // decryption plans are never shared. The losing preparation is cancelled.
             let pair = Array(candidates.prefix(2))
@@ -107,7 +107,7 @@ public actor NativeProgressiveMedia {
                     for (index, candidate) in pair.enumerated() {
                         group.addTask {
                             if index > 0 { try await self.waitForAlternate() }
-                            return try await self.prepare(source: candidate, episodeID: episodeID, fresh: true, deadline: deadline)
+                            return try await self.prepare(source: candidate, episodeID: episodeID, fresh: fresh, deadline: deadline)
                         }
                     }
                     defer { group.cancelAll() }
@@ -389,12 +389,14 @@ public actor NativeMediaStream: Hashable {
         // The resource loader requests bounded windows; reject accidental whole-file buffering.
         guard range.count <= 8 * 1024 * 1024 else { throw NativeProgressiveError.invalidRange }
         if let permanentFailure { throw permanentFailure }
-        var output = Data(); output.reserveCapacity(range.count)
+        if range == 0..<prefix.count { return prefix }
+        var output = Data()
         var offset = range.lowerBound
         while offset < range.upperBound {
             try Task.checkCancellation()
             if offset < prefix.count {
                 let end = min(range.upperBound, prefix.count)
+                output.reserveCapacity(range.count)
                 output.append(prefix[offset..<end]); offset = end; continue
             }
             let index = offset / chunkSize
@@ -414,6 +416,8 @@ public actor NativeMediaStream: Hashable {
             try Task.checkCancellation()
             if let permanentFailure { throw permanentFailure }
             let upper = min(range.upperBound, end)
+            if range == start..<end, chunk.startIndex == 0 { return chunk }
+            if output.isEmpty { output.reserveCapacity(range.count) }
             output.append(chunk[(offset - start)..<(upper - start)])
             offset = upper
         }

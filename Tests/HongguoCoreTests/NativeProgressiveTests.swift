@@ -538,7 +538,8 @@ struct NativeRecoveryRaceTests {
     private func source() -> NativeMediaSource {
         .init(url: URL(string: "https://race-backup.fqnovelvod.com/video.mp4")!, contentKey: nil, userAgent: "Fixture", codec: "h264", quality: "1080p")
     }
-    @Test func recoveryRacesBoundedIndependentStreamsAndCancelsTheSlowLoser() async throws {
+    @Test(arguments: [false, true])
+    func foregroundRacesBoundedIndependentStreamsAndCancelsTheSlowLoser(fresh: Bool) async throws {
         let primaryStarted = RecoveryRaceGate(), holdPrimary = RecoveryRaceGate()
         let firstBytes = ProgressiveBytes(streamFixture(payload: Data(repeating: 0x11, count: 400_000), samples: 1).data) {
             primaryStarted.open()
@@ -552,7 +553,7 @@ struct NativeRecoveryRaceTests {
         let media = NativeProgressiveMedia(waitForAlternate: { try await primaryStarted.wait() },
                                           makeFetcher: { $0.url == primary.url ? firstBytes : fastBytes })
         let stream = try await PlaybackTransferContext.$raceAlternates.withValue(true) {
-            try await media.preparePlayback(source: primary, episodeID: "123", fresh: true)
+            try await media.preparePlayback(source: primary, episodeID: "123", fresh: fresh)
         }
         #expect(try await stream.read(range: 0..<fastFixture.data.count) == fastFixture.data)
         #expect(await firstBytes.cancellations == 1)
