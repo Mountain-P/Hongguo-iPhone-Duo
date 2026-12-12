@@ -129,6 +129,16 @@
                 ...(Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? { status: error.status } : {}) }));
         });
     };
+    global.__startSeriesEpisodes = seriesId => {
+        controller = new AbortController();
+        global.require('app-source').fetchAppSeriesEpisodes(seriesId, { signal: controller.signal }).then(value => {
+            global._nativeComplete(JSON.stringify(value));
+        }, error => {
+            const code = String(error.code || error.name || 'ERR_NETWORK');
+            global._nativeComplete(JSON.stringify({ error: /^[A-Z][A-Z0-9_]{0,40}$/.test(code) ? code : 'ERR_NETWORK',
+                ...(Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? { status: error.status } : {}) }));
+        });
+    };
     global.__startResolve = (episodeID, contentType, preference = 'automatic', offlineDirect = false) => {
         if (!['automatic', 'dataSaver'].includes(preference) || typeof offlineDirect !== 'boolean') {
             global._nativeComplete(JSON.stringify({ error: 'APP_INPUT' }));

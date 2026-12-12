@@ -146,7 +146,6 @@ final class ContinuePlaybackModel: ObservableObject {
 
     init(preparationTimeout: Duration = .seconds(30),
          loadDetail: @escaping @Sendable (any CatalogService, String) async throws -> SeriesDetail = { service, id in
-        if let bridge = service as? BridgeService { return try await bridge.verifiedDetail(id: id) }
         return try await service.detail(id: id)
     }) {
         self.preparationTimeout = preparationTimeout

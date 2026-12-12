@@ -5,7 +5,7 @@ import UIKit
 
 extension CatalogService {
     var usesHongguoWebsiteCatalog: Bool {
-        self is NativeCatalogService || self is DirectWebService || (self as? HomeRelayService)?.usesServerLibrary == false
+        self is NativeCatalogService || self is DirectWebService
     }
 }
 

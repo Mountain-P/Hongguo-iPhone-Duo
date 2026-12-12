@@ -162,29 +162,99 @@ function playbackRequest(payload, identity, host = new URL(VIDEO_API).hostname) 
     } };
 }
 
-// Current playback request profile: N3urda/hongguoTV ef328f3 (2026-11-23).
-// Sign the exact gzip bytes sent on the wire. Account/search profiles stay separate.
-function primaryPlaybackRequest(vid, identity, contentType = '1004', alternate = false) {
-    const { signPlaybackV5 } = require('./playback-v5');
+// Current playback request profile: ByteDance mssec v04.10.03, verified working anonymously
+// against the live video-model endpoint. Signs x-khronos/x-helios/x-medusa/x-ss-stub only
+// (no argus/ladon/gorgon), selects a branch-12 query, and keeps one consistent device
+// picture across the query and the Medusa `who`. Adapted from OOIUa/hongguo-ios.
+const PLAYBACK_V5_PROFILE = {
+    device_platform: 'android', os: 'android', ssmix: 'a', channel: 'vivo_8662_64', aid: '8662',
+    app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32', manifest_version_code: '74332',
+    update_version_code: '74332', resolution: '1920*1080', dpi: '280', device_type: 'PGT-AN10',
+    device_brand: 'HONOR', language: 'zh', os_api: '31', os_version: '12', ac: 'wifi', host_abi: 'arm64-v8a',
+    dragon_device_type: 'phone', pv_player: '74332', compliance_status: '0', need_personal_recommend: '1',
+    player_so_load: '1', is_android_pad_screen: '0', rom_version: 'V417IR+release-keys',
+};
+const PLAYBACK_V5_UA = 'com.phoenix.read/74332 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)';
+function primaryPlaybackRequest(vid, identity, contentType = '1', alternate = false) {
+    const { hgSignedPlaybackV5 } = require('./playback-v5');
+    const device = { ...PLAYBACK_V5_PROFILE, device_id: identity.device_id, iid: identity.iid, cdid: identity.cdid };
+    const pairs = Object.keys(device).sort().map(key => [key, device[key]]);
     const payload = JSON.stringify({
-        biz_param: { detail_page_version: 0, device_level: 2, disable_digg_stat: false,
+        mixed_video_id_map: { [contentType]: [vid] }, dr_scene: 'player',
+        biz_param: { detail_page_version: 0, device_level: 1, disable_digg_stat: false,
             disable_video_relate_book: false, need_all_video_definition: true, need_mp4_align: false,
-            use_os_player: false, use_server_dns: false, video_platform: 1024 },
-        mixed_video_id_map: { [contentType]: [vid] }, dr_scene: 'preload',
+            use_os_player: false, use_server_dns: false, video_platform: 1024, caller_scene: 'player' },
     });
     const body = gzipSync(Buffer.from(payload));
-    const signed = signPlaybackV5({
-        base: alternate ? PLAYER_API.replace('reading.snssdk.com', 'api5-normal-sinfonlinea.fqnovel.com') : PLAYER_API,
-        values: { aid: '8662', app_name: 'novelread', version_code: '74532', version_name: '7.4.5.32',
-            update_version_code: '74532', manifest_version_code: '74532', os: 'android', ssmix: 'a',
-            channel: 'update_64', device_platform: 'android', device_type: '25053RT47C', device_brand: 'Redmi',
-            os_version: '16', os_api: '36', ac: 'wifi', language: 'zh', host_abi: 'arm64-v8a',
-            iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id },
-        body, now: Date.now(),
-    });
-    return { ...signed, body, method: 'POST', headers: { ...signed.headers,
-        'User-Agent': 'com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)',
-        Accept: 'application/json', 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip' } };
+    const host = alternate ? 'api5-normal-sinfonlineb.fqnovel.com' : 'api5-normal-sinfonlinea.fqnovel.com';
+    const base = `https://${host}/novel/player/multi_video_model/player/v1`;
+    const signed = JSON.parse(hgSignedPlaybackV5(base, JSON.stringify(pairs), body.toString('base64'),
+        JSON.stringify(device), Date.now()));
+    return { url: signed.url, body, method: 'POST', headers: { ...signed.headers,
+        'User-Agent': PLAYBACK_V5_UA, Accept: 'application/json; charset=utf-8',
+        'Content-Type': 'application/json; charset=UTF-8', 'Content-Encoding': 'gzip',
+        'x-ss-dp': '8662', 'sdk-version': '2', 'passport-sdk-version': '5051452',
+        'x-tt-store-region': 'cn', 'x-tt-store-region-src': 'did' } };
+}
+
+// Full-series episode list via the App player API. The public website only exposes a
+// few playable links; this returns every episode's authoritative vid for the selector.
+// multi_video_detail/v1/ answers for a registered anonymous device, like playback.
+function seriesDetailRequest(seriesId, identity, host = 'api5-normal-sinfonlineb.fqnovel.com') {
+    const { signPlayer } = require('./playback-signature');
+    const body = gzipSync(Buffer.from(JSON.stringify({ series_id: String(seriesId) })));
+    const requestTicket = Date.now(), khronos = Math.floor(requestTicket / 1000);
+    const device = { ...DEVICE, version_code: '74332', version_name: '7.4.3.32',
+        manifest_version_code: '74332', update_version_code: '74332', pv_player: '74332',
+        device_id: identity.device_id, iid: identity.iid, cdid: identity.cdid };
+    const query = pythonUrlEncode({ ...device, ts: String(khronos), _rticket: String(requestTicket) });
+    const url = `https://${host}/novel/player/multi_video_detail/v1/?${query}`;
+    const signed = signPlayer({ query, body, ts: khronos });
+    return { url, body, headers: {
+        'User-Agent': VIDEO_UA.replace(DEVICE.version_code, device.version_code),
+        Accept: 'application/json; charset=utf-8,application/x-protobuf',
+        'Content-Type': 'application/json; charset=UTF-8', 'Content-Encoding': 'gzip',
+        'x-ss-stub': signed['x-ss-stub'], 'passport-sdk-version': '5051452',
+        'x-ss-req-ticket': signed['x-ss-req-ticket'], 'sdk-version': '2', 'x-xs-from-web': '0',
+        'x-ss-dp': String(device.aid), 'x-khronos': signed['x-khronos'],
+        'x-ladon': signed['x-ladon'], 'x-argus': signed['x-argus'], 'x-tt-dt': '',
+        'x-tt-store-region': 'cn', 'x-tt-store-region-src': 'did',
+    } };
+}
+
+async function fetchAppSeriesEpisodes(seriesId, options = {}) {
+    seriesId = String(seriesId || '');
+    if (!/^\d{1,30}$/.test(seriesId)) throw Object.assign(new Error('剧集编号无效'), { code: 'APP_INPUT' });
+    const deadline = Date.now() + 12000;
+    const timeout = AbortSignal.timeout(12000);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const identity = await playbackDevice({ scope: 'tab', signal, deadline });
+    const request = seriesDetailRequest(seriesId, identity);
+    const response = await requestJson(request.url, { method: 'POST', headers: request.headers, data: request.body,
+        preserveLargeIntegerFields: ['series_id', 'vid', 'related_novel_book_id'], forbidRedirects: true },
+        Math.min(deadline, Date.now() + 8000), signal);
+    if (Number(response.code ?? response.Code ?? 0) !== 0) throw Object.assign(new Error('App 接口暂未提供该剧选集'), { code: 'BUSINESS_REJECTED' });
+    const data = response.data?.[seriesId]?.video_data || response.data?.video_data;
+    const list = data && Array.isArray(data.video_list) ? data.video_list : null;
+    if (!list || !list.length || list.length > 5000) throw Object.assign(new Error('App 接口未返回选集列表'), { code: 'INVALID_RESPONSE' });
+    const seriesContentType = /^\d{1,16}$/.test(String(data.content_type ?? '')) ? String(data.content_type) : '';
+    const episodes = [];
+    const seen = new Set();
+    for (const row of list) {
+        if (!row || typeof row !== 'object') continue;
+        const vid = String(row.vid ?? '');
+        const index = Number(row.vid_index);
+        if (!/^\d{1,30}$/.test(vid) || !/[1-9]/.test(vid) || !Number.isSafeInteger(index) || index < 1 || index > 5000 || seen.has(vid)) continue;
+        seen.add(vid);
+        const rowContentType = /^\d{1,16}$/.test(String(row.content_type ?? '')) ? String(row.content_type) : seriesContentType;
+        episodes.push({ vid, index, available: row.disable_play !== true, contentType: rowContentType });
+    }
+    if (!episodes.length) throw Object.assign(new Error('选集列表为空'), { code: 'INVALID_RESPONSE' });
+    episodes.sort((a, b) => a.index - b.index);
+    const count = Number(data.episode_cnt);
+    return { seriesId, contentType: seriesContentType,
+        episodeCount: Number.isSafeInteger(count) && count > 0 && count <= 5000 ? count : episodes.length,
+        episodes };
 }
 
 function parseSearchInteger(value) {
@@ -731,4 +801,4 @@ function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata
         });
 }
 
-module.exports = { fetchAppPlayUrl, parseAppPlayModel, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedAccountLibraryRequest, signedNativePhoneRequest, internationalGorgon, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };
+module.exports = { fetchAppPlayUrl, fetchAppSeriesEpisodes, parseAppPlayModel, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedAccountLibraryRequest, signedNativePhoneRequest, internationalGorgon, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };

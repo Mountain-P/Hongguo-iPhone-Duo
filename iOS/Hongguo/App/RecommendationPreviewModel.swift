@@ -457,8 +457,7 @@ final class RecommendationPreviewModel: ObservableObject {
         let task = Task(priority: priority) {
             try Task.checkCancellation()
             let detail: SeriesDetail
-            if let bridge = service as? BridgeService { detail = try await bridge.verifiedDetail(id: seriesID) }
-            else { detail = try await service.detail(id: seriesID) }
+            detail = try await service.detail(id: seriesID)
             try Task.checkCancellation()
             if detail.series.id == seriesID, detail.episodes.isEmpty, let listed = detail.websiteEpisodes {
                 if let offline = service.offlinePlayback, let saved = await offline.fallbackDetail(seriesID: seriesID),

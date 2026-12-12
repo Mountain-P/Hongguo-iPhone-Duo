@@ -806,7 +806,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
 
     func pauseAndSave() {
         if hasStarted, !isPreview, errorMessage == nil, !reachedEnd,
-           service is HomeRelayService || service is NativeCatalogService {
+           service is NativeCatalogService {
             if playbackSpeed.wantsPlayback { lastPausedPosition = resumePosition }
             longPauseRecovery.pause(at: ProcessInfo.processInfo.systemUptime)
         }
@@ -915,14 +915,12 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         loadTask = Task { [weak self] in
             do {
                 let source: PlaybackSource
-                var relayPrefix: RelayPlaybackOpening?
                 if let preparedTask {
                     source = try await withTaskCancellationHandler { try await preparedTask.value } onCancel: { preparedTask.cancel() }
                 } else if let preparedSource { source = preparedSource }
                 else if !fresh, let opening = await nextPrefetcher.takeOpening(seriesID: seriesID, episodeID: episode.id,
                     preference: (service as? NativeCatalogService)?.playbackQuality, service: service) {
                     source = opening.source
-                    relayPrefix = opening.relayPrefix
                     self?.traceHealth("prefetched opening adopted")
                 } else {
                     source = try await PlaybackTransferContext.$raceAlternates.withValue(true) {
@@ -931,7 +929,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
                 }
                 try Task.checkCancellation()
                 guard let self, self.generation == requestGeneration else { return }
-                self.configure(source: source, relayPrefix: relayPrefix, generation: requestGeneration)
+                self.configure(source: source, generation: requestGeneration)
             } catch is CancellationError {
                 // Superseded requests have already changed generation or been
                 // cancelled. A source may also interrupt the current request.
@@ -974,9 +972,6 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         }
         return { service, fresh in
             try await PlaybackMeasurement.$lookupReporter.withValue(report) {
-                if service is HomeRelayService {
-                    return try await service.playback(seriesID: seriesID, episodeID: episodeID, fresh: fresh)
-                }
                 return try await PlaybackMeasurement.measureLookup(via: route) {
                     try await service.playback(seriesID: seriesID, episodeID: episodeID, fresh: fresh)
                 }
@@ -985,16 +980,15 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     }
 
     private var diagnosticRoute: PlaybackMeasurement.Route {
-        if service is HomeRelayService { return .relay }
         if service is NativeCatalogService { return .direct }
         if service is OfflinePlaybackService { return .offline }
-        return .bridge
+        return .direct
     }
 
-    private func configure(source: PlaybackSource, relayPrefix: RelayPlaybackOpening?, generation requestGeneration: UUID) {
+    private func configure(source: PlaybackSource, generation requestGeneration: UUID) {
         nativeVariant = source.nativeStream?.variant
         let asset: AVURLAsset
-        let relayMedia = (service as? HomeRelayService)?.servesMedia(at: source.url) == true
+        let relayMedia = false
         if let id = diagnosticsID {
             let actualRoute: PlaybackMeasurement.Route
             if source.nativeStream != nil { actualRoute = .direct }
@@ -1010,7 +1004,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
             asset = AVURLAsset(url: source.url)
         } else {
             let resourceLoader = AuthenticatedMediaLoader(url: source.url, headers: source.headers,
-                resumesInterruptedRanges: relayMedia, opening: relayPrefix)
+                resumesInterruptedRanges: relayMedia)
             loader = resourceLoader
             asset = resourceLoader.makeAsset()
         }
@@ -1228,7 +1222,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         guard let currentEpisode else { cancelNextEpisodePrefetch(); return }
         let context = EpisodePrefetchState.Context(elapsed: elapsed, duration: duration, rate: effectiveSpeed,
             bufferedAhead: bufferedSeconds(at: elapsed),
-            allowed: !isPreview && (service is NativeCatalogService || service is HomeRelayService) && autoNext && sceneActive && hasStarted
+            allowed: !isPreview && service is NativeCatalogService && autoNext && sceneActive && hasStarted
                 && playbackSpeed.wantsPlayback && isPlaying && !isLoading && !isBuffering
                 && errorMessage == nil && prefetchNetworkAllowed && recoveryPreparation == nil)
         switch nextPrefetchState.update(episodeID: currentEpisode.id, nextEpisodeID: nextEpisode?.id, context: context) {

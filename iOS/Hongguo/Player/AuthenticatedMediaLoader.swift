@@ -28,7 +28,6 @@ final class AuthenticatedMediaLoader: NSObject, AVAssetResourceLoaderDelegate, U
 
     private let sourceURL: URL
     private let headers: [String: String]
-    private let opening: RelayPlaybackOpening?
     private let resumesInterruptedRanges: Bool
     private let queue = DispatchQueue(label: "tw.mountainp.hongguo.media")
     private var pending: [Int: Pending] = [:]
@@ -53,8 +52,7 @@ final class AuthenticatedMediaLoader: NSObject, AVAssetResourceLoaderDelegate, U
         return URLSession(configuration: configuration, delegate: self, delegateQueue: operations)
     }()
 
-    init(url: URL, headers: [String: String], resumesInterruptedRanges: Bool = false, opening: RelayPlaybackOpening? = nil) {
-        self.opening = opening
+    init(url: URL, headers: [String: String], resumesInterruptedRanges: Bool = false) {
         self.sourceURL = url
         self.headers = headers
         self.resumesInterruptedRanges = resumesInterruptedRanges
@@ -96,30 +94,6 @@ final class AuthenticatedMediaLoader: NSObject, AVAssetResourceLoaderDelegate, U
         }
         let entry = Pending(loadingRequest, offset: offset, length: Int(remaining),
                             allToEnd: dataRequest?.requestsAllDataToEndOfResource ?? false)
-        if let opening {
-            guard offset < opening.totalLength else {
-                loadingRequest.finishLoading(with: Self.failure("影片資料範圍無效。"))
-                return true
-            }
-            entry.totalLength = opening.totalLength
-            entry.etag = opening.etag
-            let target = entry.allToEnd ? opening.totalLength - offset : min(remaining, opening.totalLength - offset)
-            entry.targetLength = target
-            if let info = loadingRequest.contentInformationRequest {
-                info.contentLength = opening.totalLength
-                info.contentType = UTType.mpeg4Movie.identifier
-                info.isByteRangeAccessSupported = true
-            }
-            if dataRequest == nil { loadingRequest.finishLoading(); return true }
-            // Offset is absolute. A crossing request first consumes its cached bytes
-            // and then fetches only the suffix, pinned to this representation.
-            if offset < Int64(opening.bytes.count) {
-                let count = min(target, Int64(opening.bytes.count) - offset)
-                dataRequest?.respond(with: opening.bytes.subdata(in: Int(offset)..<Int(offset + count)))
-                entry.delivered = count
-                if count == target { loadingRequest.finishLoading(); return true }
-            }
-        }
         startRequest(entry)
         return true
     }

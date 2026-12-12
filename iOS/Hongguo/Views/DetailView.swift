@@ -26,7 +26,6 @@ struct DetailView: View {
     @State private var error: String?
     @State private var refreshFailed = false
     @State private var isLoading = false
-    @State private var loadedFromRelay = false
     @State private var loadID = UUID()
     @State private var lastLoadedKey = ""
     @State private var route: PlaybackRoute?
@@ -50,7 +49,7 @@ struct DetailView: View {
     private var discovery: SeriesDiscoveryMetadata? { hasCurrentSnapshot ? detail?.discovery : nil }
     private var loadKey: String { "\(series.id):\(model.revision.uuidString):\(model.downloads.scope)" }
     private var offlineStart: OfflineDownloadItem? {
-        guard loadedService?.usesHongguoWebsiteCatalog ?? (model.catalogSource == .website) else { return nil }
+        guard loadedService?.usesHongguoWebsiteCatalog ?? true else { return nil }
         return OfflineDownloadItem.nextToWatch(in: downloads.items.filter {
             $0.key.scope == downloads.scope && $0.key.seriesID == series.id
         })
@@ -75,17 +74,6 @@ struct DetailView: View {
                    usesOfficialCatalog {
                     websiteEpisodes(entries, detail: detail)
                 }
-                if model.playbackMode == .relay, model.catalogSource == .website, model.isPlaybackConfigured,
-                   (hasCurrentSnapshot && detail?.episodes.contains(where: \.isAvailable) == false) || (!hasCurrentSnapshot && error != nil) {
-                    Button {
-                        Task { await load(fromRelay: true) }
-                    } label: {
-                        Label("讀取家中中繼選集", systemImage: "server.rack")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(isLoading)
-                    .accessibilityIdentifier("detail.loadRelayEpisodes")
-                }
                 if let item = offlineStart {
                     Button {
                         Task { await playDownloaded(item) }
@@ -96,11 +84,6 @@ struct DetailView: View {
                     .buttonStyle(.bordered).disabled(openingDownload)
                     .accessibilityIdentifier("detail.playDownloaded")
                     if let downloadError { Text(downloadError).font(.footnote).foregroundStyle(Theme.muted) }
-                }
-                if !model.isPlaybackConfigured, model.catalogSource == .bridge {
-                    StatusCard(icon: "play.rectangle", title: "設定自訂播放服務",
-                               message: "輸入你的服務網址，即可取得該服務提供的劇集。",
-                               actionTitle: "設定播放服務", action: { showingPlaybackSetup = true })
                 }
                 if let discovery { sourceFacts(discovery) }
                 if !current.description.isEmpty {
@@ -202,7 +185,7 @@ struct DetailView: View {
 
     private var usesOfficialCatalog: Bool {
         if let loadedService { return loadedService.usesHongguoWebsiteCatalog }
-        return model.catalogSource == .website && !model.isPlaybackConfigured && hasCurrentSnapshot
+        return hasCurrentSnapshot
     }
 
     private func websiteEpisodes(_ entries: [WebsiteEpisode], detail: SeriesDetail) -> some View {
@@ -288,7 +271,7 @@ struct DetailView: View {
         let episodes = selectedGroup?.episodes ?? detail.episodes
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(loadedFromRelay ? "家中中繼選集" : "選集").font(.title3.weight(.bold))
+                Text("選集").font(.title3.weight(.bold))
                 Spacer()
                 Text("\(detail.episodes.count) 集").font(.caption2).foregroundStyle(Theme.muted)
             }
@@ -422,25 +405,20 @@ struct DetailView: View {
 
     private func startLabel(for episode: Episode) -> String {
         guard let record = model.record(for: current) else { return "開始觀看" }
-        if loadedFromRelay && !((detail?.episodes.contains { $0.id == record.episode.id }) ?? false) {
-            return "播放第 \(episode.number) 集"
-        }
         if record.isEpisodeCompleted && record.episode.id == episode.id { return "重新觀看 · 第 \(episode.number) 集" }
         return "接著看 · 第 \(episode.number) 集"
     }
 
-    private func load(fromRelay: Bool? = nil) async {
+    private func load() async {
         guard !Task.isCancelled else { return }
         let request = UUID()
         let key = loadKey
         let keepSnapshot = hasCurrentSnapshot
-        let requestRelay = fromRelay ?? (keepSnapshot && loadedFromRelay)
         loadID = request
         locationTask?.cancel(); locationTask = nil
         episodeJumpFocused = false
         if !keepSnapshot {
             downloadError = nil
-            loadedFromRelay = false
             episodeIndex = nil; selectedEpisodeGroupID = nil; locatedEpisodeID = nil
             episodeJumpText = ""; episodeJumpMessage = nil
             dismissPlayback(); loadedService = nil; detail = nil
@@ -448,34 +426,19 @@ struct DetailView: View {
         isLoading = true; error = nil; refreshFailed = false
         defer { if request == loadID { isLoading = false } }
         do {
-            if model.isPlaybackConfigured {
-                let service = try model.playbackService()
-                let result: SeriesDetail
-                if requestRelay, let relay = service as? HomeRelayService {
-                    result = try await relay.relayEpisodes(seriesID: series.id, keeping: keepSnapshot ? detail : nil)
-                } else if let bridge = service as? BridgeService {
-                    result = try await bridge.verifiedDetail(id: series.id)
-                } else {
-                    do { result = try await service.detail(id: series.id) }
-                    catch {
-                        try Task.checkCancellation()
-                        guard !keepSnapshot, PlaybackRecovery.shouldRetry(error, attempt: 0),
-                              let saved = await service.offlinePlayback?.fallbackDetail(seriesID: series.id) else { throw error }
-                        result = saved
-                    }
-                }
+            let service = try model.playbackService()
+            let result: SeriesDetail
+            do { result = try await service.detail(id: series.id) }
+            catch {
                 try Task.checkCancellation()
-                guard request == loadID, key == loadKey else { return }
-                loadedFromRelay = requestRelay && service is HomeRelayService
-                loadedService = service; detail = result; lastLoadedKey = key
-                updateEpisodeIndex(result)
-            } else {
-                let result = try await DirectWebService().detail(id: series.id)
-                try Task.checkCancellation()
-                guard request == loadID, key == loadKey else { return }
-                detail = result; lastLoadedKey = key
-                updateEpisodeIndex(result)
+                guard !keepSnapshot, PlaybackRecovery.shouldRetry(error, attempt: 0),
+                      let saved = await service.offlinePlayback?.fallbackDetail(seriesID: series.id) else { throw error }
+                result = saved
             }
+            try Task.checkCancellation()
+            guard request == loadID, key == loadKey else { return }
+            loadedService = service; detail = result; lastLoadedKey = key
+            updateEpisodeIndex(result)
         } catch {
             if request == loadID, key == loadKey, !Task.isCancelled {
                 self.error = error.localizedDescription

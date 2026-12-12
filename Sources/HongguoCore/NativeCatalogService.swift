@@ -188,8 +188,32 @@ public struct NativeCatalogService: CatalogService {
         guard let html = String(data: data, encoding: .utf8) else { throw CatalogError.malformedResponse }
         let entry = try NativeCatalogParser.detail(html: html, seriesID: id)
         try Task.checkCancellation()
-        await cache.store(entry)
-        return entry
+        let resolved = await Self.applyingAppEpisodes(to: entry, seriesID: id)
+        await cache.store(resolved)
+        return resolved
+    }
+
+    /// Replaces the website's short, preview-limited episode list with the App player
+    /// API's full run when it returns at least as many episodes. The website still
+    /// supplies the series card, artist metadata and anonymous fallback.
+    static func applyingAppEpisodes(to entry: NativeCatalogEntry, seriesID: String) async -> NativeCatalogEntry {
+        let websiteCount = entry.detail.episodes.count + (entry.detail.websiteEpisodes?.count ?? 0)
+        guard let app = try? await NativeJSRuntime().seriesEpisodes(seriesID: seriesID),
+              app.episodes.count >= max(websiteCount, 1) else { return entry }
+        let episodes = app.episodes.map { episode in
+            Episode(id: episode.vid, number: episode.index,
+                    title: "第 \(episode.index) 集", isAvailable: episode.available)
+        }
+        var detail = entry.detail
+        detail.episodes = episodes
+        detail.reportedEpisodeCount = app.episodeCount
+        // The full native list supersedes the website's preview links, so the detail
+        // screen renders the complete selector instead of the few public episodes.
+        detail.websiteEpisodes = nil
+        let candidate = app.contentType.isEmpty ? (app.episodes.first?.contentType ?? "") : app.contentType
+        let contentType = (1...16).contains(candidate.utf8.count)
+            && candidate.utf8.allSatisfy { (48...57).contains($0) } ? candidate : entry.contentType
+        return NativeCatalogEntry(detail: detail, contentType: contentType)
     }
 }
 

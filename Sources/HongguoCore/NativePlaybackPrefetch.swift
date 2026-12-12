@@ -18,7 +18,6 @@ public actor NativePlaybackPrefetch {
     private var generation = UUID()
     public struct Opening: Sendable {
         public let source: PlaybackSource
-        public let relayPrefix: RelayPlaybackOpening?
     }
     private var prepared: (series: String, episode: String, scope: UUID?, opening: Opening, expires: Double)?
 
@@ -36,13 +35,13 @@ public actor NativePlaybackPrefetch {
         guard let opening = await matchingOpening(seriesID: seriesID, episodeID: episodeID, preference: preference,
                                                    scope: service.flatMap(Self.scope), consume: true) else { return nil }
         if let local = await service?.offlinePlayback?.source(seriesID: seriesID, episodeID: episodeID) {
-            return Opening(source: local, relayPrefix: nil)
+            return Opening(source: local)
         }
         return opening
     }
 
     private static func scope(_ service: any CatalogService) -> UUID? {
-        (service as? NativeCatalogService)?.openingScope ?? (service as? HomeRelayService)?.openingScope
+        (service as? NativeCatalogService)?.openingScope
     }
 
     private func matchingOpening(seriesID: String, episodeID: String, preference: NativePlaybackQuality?,
@@ -53,7 +52,7 @@ public actor NativePlaybackPrefetch {
             let owner = generation
             guard preference.map({ $0 == stream.variant.preference }) ?? true, await stream.isReusable,
                   owner == generation, prepared != nil else { return nil }
-        } else if value.opening.relayPrefix == nil { return nil }
+        } else { return nil }
         if consume { prepared = nil }
         return value.opening
     }
@@ -85,13 +84,7 @@ public actor NativePlaybackPrefetch {
                 try Task.checkCancellation()
                 if source.url.isFileURL, service.offlinePlayback != nil { return }
                 guard let stream = source.nativeStream else {
-                    guard warmOpening, let relay = service as? HomeRelayService, relay.servesMedia(at: source.url) else {
-                        throw PlaybackPrefetchError.unsupported
-                    }
-                    let prefix = try await RelayPlaybackOpening.fetch(source, rate: playbackRate)
-                    try Task.checkCancellation()
-                    self.remember(source, relayPrefix: prefix, seriesID: seriesID, episodeID: episodeID, scope: scope, generation: request)
-                    return
+                    throw PlaybackPrefetchError.unsupported
                 }
                 if warmOpening {
                     let count = PlaybackReadAheadBudget.bytes(totalLength: stream.totalLength, duration: stream.mediaDuration,
@@ -126,9 +119,9 @@ public actor NativePlaybackPrefetch {
         }
     }
 
-    private func remember(_ source: PlaybackSource, relayPrefix: RelayPlaybackOpening? = nil, seriesID: String, episodeID: String, scope: UUID?, generation request: UUID) {
+    private func remember(_ source: PlaybackSource, seriesID: String, episodeID: String, scope: UUID?, generation request: UUID) {
         guard request == generation else { return }
-        prepared = (seriesID, episodeID, scope, Opening(source: source, relayPrefix: relayPrefix), ProcessInfo.processInfo.systemUptime + 45)
+        prepared = (seriesID, episodeID, scope, Opening(source: source), ProcessInfo.processInfo.systemUptime + 45)
     }
 
     public func cancel() {
