@@ -6,26 +6,17 @@ import HongguoCore
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.scenePhase) private var scenePhase
-    @State private var selectedTab: MainTab = .home
+    @State private var selectedTab: MainTab = .preview
     @StateObject private var libraryFlush = LibraryFlushCoordinator()
 
     private enum MainTab: String, Hashable {
-        case home = "首頁", preview = "試看", theater = "劇場", library = "我的"
+        case preview = "推薦", home = "瀏覽", theater = "劇場", library = "我的"
     }
 
     private var tabBarVisibility: Visibility { (model.isImmersivePlayback || model.isImmersivePreview) ? .hidden : .visible }
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            NavigationStack {
-                HomeFeedView(isActive: selectedTab == .home)
-                    .navigationDestination(for: Series.self) { detailDestination($0) }
-                    .toolbar(tabBarVisibility, for: .tabBar)
-            }
-            .toolbar(tabBarVisibility, for: .tabBar)
-            .tabItem { Label(MainTab.home.rawValue, systemImage: "house.fill") }
-            .tag(MainTab.home)
-
             NavigationStack {
                 GeometryReader { safeGeometry in
                     RecommendationPreviewView(isActive: selectedTab == .preview,
@@ -35,8 +26,17 @@ struct RootView: View {
                 }
             }
             .toolbar(tabBarVisibility, for: .tabBar)
-            .tabItem { Label(MainTab.preview.rawValue, systemImage: "play.rectangle.fill") }
+            .tabItem { Label(MainTab.preview.rawValue, systemImage: "flame.fill") }
             .tag(MainTab.preview)
+
+            NavigationStack {
+                HomeFeedView(isActive: selectedTab == .home)
+                    .navigationDestination(for: Series.self) { detailDestination($0) }
+                    .toolbar(tabBarVisibility, for: .tabBar)
+            }
+            .toolbar(tabBarVisibility, for: .tabBar)
+            .tabItem { Label(MainTab.home.rawValue, systemImage: "square.grid.2x2.fill") }
+            .tag(MainTab.home)
 
             NavigationStack {
                 ExploreView()
