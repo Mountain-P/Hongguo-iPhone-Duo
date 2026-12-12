@@ -26,6 +26,8 @@ struct PlayerScreen: View {
     private let onOpenSeries: (() -> Void)?
     private let onTransitionFrameConsumed: ((UUID) -> Void)?
     @State private var showingEpisodes = false
+    @State private var showingMore = false
+    @StateObject private var pip = PictureInPictureController()
     @State private var controlsVisible = true
     // A new preference version applies the fill-first default once to existing
     // installs. Subsequent manual fit/fill choices remain persistent.
@@ -101,6 +103,10 @@ struct PlayerScreen: View {
                                 surfaceReadyItem = ready ? model.playbackItemIdentity : nil
                                 if ready { model.recordFirstFrame() }
                                 finishTransitionIfReady()
+                            },
+                            onLayerAvailable: { layer in
+                                guard !isPreview else { return }
+                                pip.attach(to: layer)
                             })
                             .frame(width: region.width, height: region.height)
                             .clipped()
@@ -252,6 +258,9 @@ struct PlayerScreen: View {
             }
         }
         .sheet(isPresented: $showingEpisodes) { episodePicker }
+        .sheet(isPresented: $showingMore) {
+            PlayerMoreSheet(model: model, fillsScreen: $fillsScreen, websiteSeriesURL: websiteSeriesURL)
+        }
     }
 
     @ToolbarContentBuilder
@@ -274,25 +283,47 @@ struct PlayerScreen: View {
             }
         }
         ToolbarItemGroup(placement: .bottomBar) {
+            if !isPreview {
+                Button(action: presentEpisodePicker) { Label("選集", systemImage: "square.grid.2x2") }
+                    .accessibilityIdentifier("player.episodes")
+            }
             Button { model.skip(-10, feedback: true); showControls() } label: { Label("後退十秒", systemImage: "gobackward.10") }
                 .disabled(model.isLoading || model.duration <= 0)
             Button { model.skip(10, feedback: true); showControls() } label: { Label("前進十秒", systemImage: "goforward.10") }
                 .disabled(model.isLoading || model.duration <= 0)
             speedMenu
-            if model.supportsPlaybackQuality {
-                PlaybackQualityMenu(model: model)
-                    .accessibilityIdentifier("player.quality")
-                    .simultaneousGesture(TapGesture().onEnded { showControls() })
+            if isPreview {
+                if model.supportsPlaybackQuality {
+                    PlaybackQualityMenu(model: model)
+                        .accessibilityIdentifier("player.quality")
+                        .simultaneousGesture(TapGesture().onEnded { showControls() })
+                }
+                Button {
+                    fillsScreen.toggle()
+                    showControls()
+                } label: {
+                    Label(fillsScreen ? "顯示完整畫面" : "填滿螢幕",
+                          systemImage: fillsScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                .accessibilityValue(fillsScreen ? "等比填滿" : "完整比例")
+            } else {
+                if pip.isSupported {
+                    Button {
+                        pip.toggle()
+                        showControls()
+                    } label: {
+                        Label(pip.isActive ? "結束子母畫面" : "子母畫面",
+                              systemImage: pip.isActive ? "pip.exit" : "pip.enter")
+                    }
+                    .disabled(!pip.isPossible)
+                    .accessibilityIdentifier("player.pip")
+                }
+                Button {
+                    showingMore = true
+                    showControls()
+                } label: { Label("更多", systemImage: "ellipsis") }
+                    .accessibilityIdentifier("player.more")
             }
-            Button {
-                fillsScreen.toggle()
-                showControls()
-            } label: {
-                Label(fillsScreen ? "顯示完整畫面" : "填滿螢幕",
-                      systemImage: fillsScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-            }
-            .accessibilityValue(fillsScreen ? "等比填滿" : "完整比例")
-            if !isPreview { moreMenu }
         }
     }
 
@@ -311,22 +342,6 @@ struct PlayerScreen: View {
             }
         } label: { Label("播放速度", systemImage: "speedometer") }
             .accessibilityValue(String(format: "%g 倍速", Double(model.effectiveSpeed)))
-            .simultaneousGesture(TapGesture().onEnded { showControls() })
-    }
-
-    private var moreMenu: some View {
-        Menu {
-            Button(action: presentEpisodePicker) { Label("選集", systemImage: "square.grid.2x2") }
-            Button {
-                model.playNext()
-                showControls()
-            } label: { Label("下一集", systemImage: "forward.end.fill") }
-                .disabled(model.nextEpisode == nil)
-            Toggle("自動播放下一集", isOn: Binding(get: { model.autoNext }, set: {
-                model.setAutoNext($0)
-                showControls()
-            }))
-        } label: { Label("更多", systemImage: "ellipsis") }
             .simultaneousGesture(TapGesture().onEnded { showControls() })
     }
 
@@ -887,6 +902,7 @@ struct NativePlayerSurface: UIViewRepresentable {
     let player: AVPlayer
     let fillsScreen: Bool
     var onReadyForDisplayChange: ((Bool) -> Void)? = nil
+    var onLayerAvailable: ((AVPlayerLayer) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -899,6 +915,11 @@ struct NativePlayerSurface: UIViewRepresentable {
         view.playerLayer.player = player
         view.playerLayer.videoGravity = fillsScreen ? .resizeAspectFill : .resizeAspect
         context.coordinator.observe(view.playerLayer, player: player, callback: onReadyForDisplayChange)
+        // Hand the backing layer up (outside this update pass) so Picture-in-Picture can bind to it.
+        if let onLayerAvailable {
+            let layer = view.playerLayer
+            Task { @MainActor in onLayerAvailable(layer) }
+        }
         return view
     }
 
