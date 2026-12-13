@@ -257,6 +257,119 @@ async function fetchAppSeriesEpisodes(seriesId, options = {}) {
         episodes };
 }
 
+// --- Danmaku (official time-anchored bullet comments) ---
+// Endpoint/payload from hongguo-android 0.7.32 danmaku/DanmakuRepository.kt via OOIUa/hongguo-ios.
+// comment/list with comment_source 601 + comment_type 20; signed with the full App-form headers
+// (the danmaku endpoint only accepts App form; the v5 player form returns 110001). One 30s window
+// per request, bounded, so a whole short-drama episode resolves in one runtime call.
+const DANMAKU_HOSTS = ['https://api5-normal-sinfonlinea.fqnovel.com',
+    'https://api5-normal-sinfonlineb.fqnovel.com', 'https://api5-normal-hl.fqnovel.com'];
+const DANMAKU_WINDOW_MS = 30000;
+function danmakuSleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+function danmakuCdid() { const h = crypto.randomBytes(16).toString('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; }
+// Comments are an anonymous surface: use a fresh random install identity per episode, not the
+// playback identity, because the platform bans identities it sees abused on this endpoint.
+function danmakuDevice() { return { ...DEVICE, iid: localId(), device_id: localId(), cdid: danmakuCdid() }; }
+
+function signedDanmakuRequest(host, vid, seriesId, durationMs, startMs, cursor, device) {
+    const body = Buffer.from(JSON.stringify({
+        comment_source: 601, server_channel: 1000, group_id: String(vid), group_type: 30,
+        comment_type: 20, sort: 1,
+        business_param: { book_id: String(seriesId), start_offset_time: Math.max(0, startMs),
+            playlet_item_duration: Math.max(0, durationMs), need_danmaku_guide_type: [1, 3, 4, 2] },
+        count: 90, cursor: cursor || '', aid: 8662, compliance_status: 0,
+    }));
+    const khronos = Math.floor(Date.now() / 1000), ticketBase = Date.now();
+    const path = `/novel/commentapi/comment/list/${String(vid)}/v1/`;
+    let query, url, requestTicket;
+    for (let n = 0; n < 128; n += 1) {
+        requestTicket = ticketBase + n;
+        query = pythonUrlEncode({ ...device, ts: String(khronos), _rticket: String(requestTicket) });
+        url = `${host}${path}?${query}`;
+        if (branchOf(url, body, khronos) === 0) break;
+        if (n === 127) throw new Error('无法生成弹幕请求签名');
+    }
+    const headers = {
+        'User-Agent': VIDEO_UA, Accept: 'application/json; charset=utf-8,application/x-protobuf',
+        'Content-Type': 'application/json; charset=UTF-8', 'x-ss-req-ticket': String(requestTicket),
+        'x-tt-request-tag': 't=0;n=0', 'sdk-version': '2', 'passport-sdk-version': '50561',
+        'x-xs-from-web': '0', 'x-tt-dt': '', 'x-vc-bdturing-sdk-version': '3.7.2.cn',
+        'comment-source': '601', 'server-channel': '1000', 'x-khronos': String(khronos),
+        'x-ladon': be32(khronos).toString('base64'), 'x-argus': le32(khronos).toString('base64'),
+        'x-gorgon': xGorgon(query, body, khronos, Math.floor(Math.random() * 65536)),
+        'x-helios': helios(khronos), 'x-medusa': buildMedusa(url, body, khronos, device),
+        'x-ss-stub': md5(body),
+    };
+    return { url, headers, body };
+}
+
+function decodeDanmaku(row, seen) {
+    const comment = (row && row.comment) || {};
+    const common = comment.common || {};
+    const text = String((common.content && common.content.text) || '').trim();
+    const rawOffset = comment.expand && comment.expand.offset_time;
+    if (typeof rawOffset === 'boolean') return null;
+    const offset = Number(rawOffset);
+    if (!text || !Number.isFinite(offset) || offset < 0) return null;
+    const id = String(comment.comment_id || '');
+    const key = id ? 'id:' + id : 'x:' + offset + ':' + text;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const stat = comment.stat || {};
+    const rawDigg = stat.digg_count;
+    const digg = rawDigg && typeof rawDigg === 'object' ? Number(rawDigg.value) || 0 : Number(rawDigg) || 0;
+    return { t: Math.round(offset), text: text.slice(0, 120), digg: Math.max(0, digg) };
+}
+
+async function fetchEpisodeDanmaku(seriesId, vid, durationMs, options = {}) {
+    seriesId = String(seriesId || '');
+    vid = String(vid || '');
+    if (!/^\d{1,30}$/.test(seriesId) || !/^\d{1,30}$/.test(vid)) {
+        throw Object.assign(new Error('弹幕编号无效'), { code: 'APP_INPUT' });
+    }
+    const duration = Math.max(0, Math.min(36000000, Number(durationMs) || 0));
+    const deadline = Date.now() + 12000;
+    const timeout = AbortSignal.timeout(12000);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const device = danmakuDevice();
+    const seen = new Set();
+    const items = [];
+    let startMs = 0, hostIndex = 0, windows = 0, failures = 0, emptyStreak = 0;
+    const maxWindows = 24;
+    while (windows < maxWindows) {
+        if (signal.aborted || Date.now() > deadline - 500) break;
+        const host = DANMAKU_HOSTS[hostIndex % DANMAKU_HOSTS.length];
+        let response;
+        try {
+            const req = signedDanmakuRequest(host, vid, seriesId, duration, startMs, '', device);
+            response = await requestJson(req.url, { method: 'POST', headers: req.headers, data: req.body, forbidRedirects: true },
+                Math.min(deadline, Date.now() + 6000), signal);
+        } catch (error) {
+            if (signal.aborted) break;
+            failures += 1;
+            hostIndex += 1;
+            if (failures >= DANMAKU_HOSTS.length) break;
+            continue;
+        }
+        if (Number(response.code ?? 0) !== 0) break;
+        const data = (response.data && typeof response.data === 'object') ? response.data : {};
+        const rows = Array.isArray(data.data_list) ? data.data_list : [];
+        for (const row of rows) { const parsed = decodeDanmaku(row, seen); if (parsed) items.push(parsed); }
+        const extra = data.extra && typeof data.extra === 'object' ? data.extra : {};
+        const serverNext = Number(extra.next_query_danmaku_list_time);
+        const hasServerNext = Number.isFinite(serverNext) && serverNext > startMs;
+        windows += 1;
+        if (rows.length === 0 && !hasServerNext) { emptyStreak += 1; if (emptyStreak >= 2) break; } else emptyStreak = 0;
+        let nextStart = hasServerNext ? serverNext : startMs + DANMAKU_WINDOW_MS;
+        if (duration > 0 && nextStart >= duration) break;
+        if (nextStart >= 36000000) break;
+        startMs = nextStart;
+        await danmakuSleep(160);
+    }
+    items.sort((a, b) => a.t - b.t || (a.text < b.text ? -1 : 1));
+    return { seriesId, vid, count: items.length, items: items.slice(0, 4000) };
+}
+
 function parseSearchInteger(value) {
     if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value.trim()))) return null;
     const number = Number(value);
@@ -801,4 +914,4 @@ function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata
         });
 }
 
-module.exports = { fetchAppPlayUrl, fetchAppSeriesEpisodes, parseAppPlayModel, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedAccountLibraryRequest, signedNativePhoneRequest, internationalGorgon, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };
+module.exports = { fetchAppPlayUrl, fetchAppSeriesEpisodes, fetchEpisodeDanmaku, parseAppPlayModel, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedAccountLibraryRequest, signedNativePhoneRequest, internationalGorgon, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };

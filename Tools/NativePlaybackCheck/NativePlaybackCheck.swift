@@ -32,6 +32,41 @@ enum NativePlaybackCheck {
                 exit(1)
             }
         }
+        if arguments.count >= 3, arguments[0] == "--danmaku" {
+            let durationMs = arguments.count >= 4 ? (Int(arguments[3]) ?? 0) : 0
+            do {
+                let started = Date()
+                let track = try await NativeDanmakuService().fetch(seriesID: arguments[1], vid: arguments[2], durationMs: durationMs)
+                let sample = track.comments.prefix(3).map { "[\($0.offsetMs)ms] \($0.text)" }.joined(separator: " | ")
+                let span = track.comments.map(\.offsetMs).max() ?? 0
+                print("danmaku=PASS count=\(track.comments.count) spanMs=\(span) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+                if !sample.isEmpty { print("sample: \(sample)") }
+                return
+            } catch {
+                print("FAIL: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+        if arguments.count == 3, arguments[0] == "--danmaku-series", let epNumber = Int(arguments[2]) {
+            do {
+                let service = NativeCatalogService(quality: quality)
+                let detail = try await service.detail(id: arguments[1])
+                guard let episode = detail.episodes.first(where: { $0.number == epNumber }) else {
+                    print("FAIL: episode \(epNumber) not found (have \(detail.episodes.count))")
+                    exit(1)
+                }
+                let started = Date()
+                let track = try await NativeDanmakuService().fetch(seriesID: arguments[1], vid: episode.id, durationMs: 0)
+                let sample = track.comments.prefix(3).map { "[\($0.offsetMs)ms] \($0.text)" }.joined(separator: " | ")
+                let span = track.comments.map(\.offsetMs).max() ?? 0
+                print("danmaku=PASS series=\(detail.series.title) ep=\(epNumber) count=\(track.comments.count) spanMs=\(span) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+                if !sample.isEmpty { print("sample: \(sample)") }
+                return
+            } catch {
+                print("FAIL: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
         let seekOnly = arguments.first == "--seek"
         let startupOnly = arguments.first == "--startup" || seekOnly
         if startupOnly { arguments.removeFirst() }

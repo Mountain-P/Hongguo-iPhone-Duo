@@ -11,11 +11,29 @@ struct PlayerMoreSheet: View {
     @ObservedObject var model: PlayerModel
     @Binding var fillsScreen: Bool
     let websiteSeriesURL: URL?
+    @Binding var danmakuEnabled: Bool
+    @Binding var danmakuFontScale: Double
+    @Binding var danmakuOpacity: Double
+    @Binding var danmakuDensity: Double
+    @Binding var danmakuSpeed: Double
+    var onDanmakuEnabledChange: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             List {
+                Section("彈幕") {
+                    Toggle(isOn: Binding(get: { danmakuEnabled }, set: { danmakuEnabled = $0; onDanmakuEnabledChange() })) {
+                        Label("開啟彈幕", systemImage: "bubble.left.and.bubble.right")
+                    }
+                    if danmakuEnabled {
+                        sliderRow("字體大小", value: $danmakuFontScale, range: 0.6...1.8, systemImage: "textformat.size")
+                        sliderRow("透明度", value: $danmakuOpacity, range: 0.3...1.0, systemImage: "circle.lefthalf.filled")
+                        sliderRow("密度", value: $danmakuDensity, range: 0.3...1.0, systemImage: "square.stack.3d.up")
+                        sliderRow("速度", value: $danmakuSpeed, range: 0.5...2.0, systemImage: "speedometer")
+                    }
+                }
+
                 if model.supportsPlaybackQuality {
                     Section("播放畫質") {
                         qualityRow("畫質優先", .automatic)
@@ -69,6 +87,13 @@ struct PlayerMoreSheet: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .preferredColorScheme(.dark)
+    }
+
+    private func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, systemImage: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(title, systemImage: systemImage).font(.subheadline)
+            Slider(value: value, in: range)
+        }
     }
 
     private func qualityRow(_ title: String, _ preference: NativePlaybackQuality) -> some View {

@@ -28,6 +28,12 @@ struct PlayerScreen: View {
     @State private var showingEpisodes = false
     @State private var showingMore = false
     @StateObject private var pip = PictureInPictureController()
+    @StateObject private var danmaku = DanmakuController()
+    @AppStorage("danmaku.enabled.v1") private var danmakuEnabled = false
+    @AppStorage("danmaku.fontScale.v1") private var danmakuFontScale = 1.0
+    @AppStorage("danmaku.opacity.v1") private var danmakuOpacity = 0.9
+    @AppStorage("danmaku.density.v1") private var danmakuDensity = 1.0
+    @AppStorage("danmaku.speed.v1") private var danmakuSpeed = 1.0
     @State private var controlsVisible = true
     // A new preference version applies the fill-first default once to existing
     // installs. Subsequent manual fit/fill choices remain persistent.
@@ -118,6 +124,7 @@ struct PlayerScreen: View {
                                 .position(x: region.midX, y: region.midY)
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
+                        danmakuLayer(region: region)
                         videoTouchSurface(width: geometry.size.width)
                             .frame(width: geometry.size.width, height: geometry.size.height)
                         if let seekNotice {
@@ -259,7 +266,10 @@ struct PlayerScreen: View {
         }
         .sheet(isPresented: $showingEpisodes) { episodePicker }
         .sheet(isPresented: $showingMore) {
-            PlayerMoreSheet(model: model, fillsScreen: $fillsScreen, websiteSeriesURL: websiteSeriesURL)
+            PlayerMoreSheet(model: model, fillsScreen: $fillsScreen, websiteSeriesURL: websiteSeriesURL,
+                            danmakuEnabled: $danmakuEnabled, danmakuFontScale: $danmakuFontScale,
+                            danmakuOpacity: $danmakuOpacity, danmakuDensity: $danmakuDensity,
+                            danmakuSpeed: $danmakuSpeed, onDanmakuEnabledChange: { reloadDanmaku() })
         }
     }
 
@@ -307,6 +317,16 @@ struct PlayerScreen: View {
                 }
                 .accessibilityValue(fillsScreen ? "等比填滿" : "完整比例")
             } else {
+                Button {
+                    danmakuEnabled.toggle()
+                    if danmakuEnabled { reloadDanmaku() }
+                    showControls()
+                } label: {
+                    Label(danmakuEnabled ? "關閉彈幕" : "開啟彈幕",
+                          systemImage: danmakuEnabled ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
+                }
+                .accessibilityValue(danmakuEnabled ? "開" : "關")
+                .accessibilityIdentifier("player.danmaku")
                 if pip.isSupported {
                     Button {
                         pip.toggle()
@@ -343,6 +363,29 @@ struct PlayerScreen: View {
         } label: { Label("播放速度", systemImage: "speedometer") }
             .accessibilityValue(String(format: "%g 倍速", Double(model.effectiveSpeed)))
             .simultaneousGesture(TapGesture().onEnded { showControls() })
+    }
+
+    @ViewBuilder
+    private func danmakuLayer(region: CGRect) -> some View {
+        ZStack {
+            Color.clear
+                .onChange(of: model.currentEpisode?.id) { _, _ in reloadDanmaku() }
+                .task(id: danmakuEnabled) { if danmakuEnabled { reloadDanmaku() } }
+            if danmakuEnabled && !isPreview && !danmaku.comments.isEmpty {
+                DanmakuOverlay(comments: danmaku.comments, player: model.player,
+                               fontScale: danmakuFontScale, opacity: danmakuOpacity,
+                               density: danmakuDensity, speed: danmakuSpeed)
+            }
+        }
+        .frame(width: region.width, height: region.height)
+        .position(x: region.midX, y: region.midY)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func reloadDanmaku() {
+        guard danmakuEnabled, !isPreview, let episode = model.currentEpisode else { return }
+        danmaku.ensureLoaded(seriesID: model.series.id, vid: episode.id, durationMs: Int(max(0, model.duration) * 1000))
     }
 
     private func viewingRegion(_ geometry: GeometryProxy) -> CGRect {
