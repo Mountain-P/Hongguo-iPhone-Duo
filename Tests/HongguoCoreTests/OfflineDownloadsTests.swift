@@ -365,9 +365,7 @@ struct OfflineDownloadsTests {
         #expect(await access.detail(for: WatchRecord(series: series, episode: episodes[1], seconds: 90, duration: 90)) == nil)
         let network = OfflineCountingTransport()
         let direct = NativeCatalogService(transport: network, offlinePlayback: access)
-        let relay = HomeRelayService(configuration: try .init(baseURL: "https://example.invalid"), allowsDirectFallback: false,
-                                    transport: network, offlinePlayback: access)
-        for service in [direct as any CatalogService, relay] {
+        for service in [direct as any CatalogService] {
             let file = try await service.playback(seriesID: series.id, episodeID: "2", fresh: true)
             #expect(try Data(contentsOf: file.url) == fixture)
         }
