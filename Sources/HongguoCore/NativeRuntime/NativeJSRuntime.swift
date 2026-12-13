@@ -70,6 +70,18 @@ final class NativeJSRuntime: @unchecked Sendable {
         return try EpisodeDanmaku.parse(raw, seriesID: seriesID, vid: vid)
     }
 
+    func episodeComments(seriesID: String, vid: String, cursor: String) async throws -> EpisodeCommentPage {
+        let arguments = try JSONSerialization.data(withJSONObject: [seriesID, vid, cursor])
+        let raw: String
+        do {
+            raw = try await run(script: "__startComments(..." + String(decoding: arguments, as: UTF8.self) + ")", watchdogSeconds: 14)
+        } catch let error as NativeSourceError {
+            throw NativeSourceError(code: error.code == "ETIMEDOUT" ? "ETIMEDOUT" : "ERR_NETWORK")
+        }
+        try Task.checkCancellation()
+        return try EpisodeCommentPage.parse(raw, seriesID: seriesID, vid: vid)
+    }
+
     func resolve(episodeID: String, contentType: String, quality preference: NativePlaybackQuality = .automatic,
                  offlineDirect: Bool = false) async throws -> NativeMediaSource {
         let arguments = try JSONSerialization.data(withJSONObject: [episodeID, contentType, preference.sourcePreference.rawValue, offlineDirect])

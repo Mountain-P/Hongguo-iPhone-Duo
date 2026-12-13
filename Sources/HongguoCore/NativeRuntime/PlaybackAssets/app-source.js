@@ -370,6 +370,112 @@ async function fetchEpisodeDanmaku(seriesId, vid, durationMs, options = {}) {
     return { seriesId, vid, count: items.length, items: items.slice(0, 4000) };
 }
 
+// --- Episode comments (official per-episode user comments / 评论) -----------
+// Same comment/list endpoint and App-form signing as danmaku, but the regular-comment
+// surface: comment_source 4 + server_channel 18 + comment_type 4, group_id = vid,
+// business_param.book_id = series. Params verified 2026-12-13 against the live server and
+// cross-checked with OOIUa/hongguo-android comments/EpisodeCommentProtocol. Anonymous
+// fresh device per fetch, like danmaku.
+function signedCommentRequest(host, vid, seriesId, cursor, device) {
+    const body = Buffer.from(JSON.stringify({
+        aid: 8662, comment_source: 4, server_channel: 18,
+        group_id: String(vid), group_type: 30, comment_type: 4,
+        sort: 1, count: 20, need_count: true, cursor: cursor || '', compliance_status: 0,
+        business_param: { book_id: String(seriesId), req_type: 0, need_count: true },
+    }));
+    const khronos = Math.floor(Date.now() / 1000), ticketBase = Date.now();
+    const path = `/novel/commentapi/comment/list/${String(vid)}/v1/`;
+    let query, url, requestTicket;
+    for (let n = 0; n < 128; n += 1) {
+        requestTicket = ticketBase + n;
+        query = pythonUrlEncode({ ...device, ts: String(khronos), _rticket: String(requestTicket) });
+        url = `${host}${path}?${query}`;
+        if (branchOf(url, body, khronos) === 0) break;
+        if (n === 127) throw new Error('无法生成评论请求签名');
+    }
+    const headers = {
+        'User-Agent': VIDEO_UA, Accept: 'application/json',
+        'Content-Type': 'application/json; charset=UTF-8', 'x-ss-req-ticket': String(requestTicket),
+        'Comment-Source': '4', 'Server-Channel': '18', 'sdk-version': '2', 'x-xs-from-web': '0',
+        'x-khronos': String(khronos), 'x-ladon': be32(khronos).toString('base64'),
+        'x-argus': le32(khronos).toString('base64'),
+        'x-gorgon': xGorgon(query, body, khronos, Math.floor(Math.random() * 65536)),
+        'x-helios': helios(khronos), 'x-medusa': buildMedusa(url, body, khronos, device),
+        'x-ss-stub': md5(body),
+    };
+    return { url, headers, body };
+}
+
+function decodeComment(row, seen) {
+    const comment = (row && row.comment) || {};
+    const common = comment.common || {};
+    if (Number(common.status ?? 1) !== 1) return null;
+    const text = String((common.content && common.content.text) || '').trim();
+    if (!text) return null;
+    const id = String(comment.comment_id || '');
+    const key = id ? 'id:' + id : 'x:' + text.slice(0, 40);
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const bi = (common.user_info && common.user_info.base_info) || {};
+    const author = String(bi.user_name || '').trim();
+    const avatar = cleanUrl(String(bi.expand_user_avatar || bi.user_avatar || ''));
+    const stat = comment.stat || {};
+    const rawDigg = stat.digg_count;
+    const digg = rawDigg && typeof rawDigg === 'object' ? Number(rawDigg.value) || 0 : Number(rawDigg) || 0;
+    const ts = Number(common.create_timestamp) || 0;
+    return { id: id || key, text: text.slice(0, 600), author: author.slice(0, 60),
+        avatar: /^https:\/\//.test(avatar) ? avatar.slice(0, 500) : '',
+        t: ts > 10000000000 ? Math.round(ts / 1000) : Math.max(0, ts),
+        digg: Math.max(0, digg) };
+}
+
+async function fetchEpisodeComments(seriesId, vid, cursor, options = {}) {
+    seriesId = String(seriesId || '');
+    vid = String(vid || '');
+    if (!/^\d{1,30}$/.test(seriesId) || !/^\d{1,30}$/.test(vid)) {
+        throw Object.assign(new Error('评论编号无效'), { code: 'APP_INPUT' });
+    }
+    const startCursor = typeof cursor === 'string' && cursor.length <= 2048 ? cursor : '';
+    const deadline = Date.now() + 12000;
+    const timeout = AbortSignal.timeout(12000);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const device = danmakuDevice();
+    const seen = new Set();
+    const items = [];
+    let nextCursor = startCursor, hostIndex = 0, pages = 0, failures = 0, hasMore = true, total = 0;
+    // One runtime call returns up to 3 pages (~60 comments); the caller pages further by cursor.
+    const maxPages = 3;
+    while (pages < maxPages && hasMore) {
+        if (signal.aborted || Date.now() > deadline - 500) break;
+        const host = DANMAKU_HOSTS[hostIndex % DANMAKU_HOSTS.length];
+        let response;
+        try {
+            const req = signedCommentRequest(host, vid, seriesId, nextCursor, device);
+            response = await requestJson(req.url, { method: 'POST', headers: req.headers, data: req.body, forbidRedirects: true },
+                Math.min(deadline, Date.now() + 6000), signal);
+        } catch (error) {
+            if (signal.aborted) break;
+            failures += 1; hostIndex += 1;
+            if (failures >= DANMAKU_HOSTS.length) break;
+            continue;
+        }
+        if (Number(response.code ?? 0) !== 0) break;
+        const data = (response.data && typeof response.data === 'object') ? response.data : {};
+        const rows = Array.isArray(data.data_list) ? data.data_list : [];
+        for (const row of rows) { const parsed = decodeComment(row, seen); if (parsed) items.push(parsed); }
+        const info = (data.common_list_info && typeof data.common_list_info === 'object') ? data.common_list_info : {};
+        const t = Number(info.total); if (Number.isFinite(t) && t > total) total = t;
+        hasMore = info.has_more === true && typeof info.cursor === 'string' && info.cursor.length > 0 && info.cursor !== nextCursor;
+        nextCursor = hasMore ? info.cursor : '';
+        pages += 1;
+        if (rows.length === 0) break;
+        if (hasMore) await danmakuSleep(140);
+    }
+    return { seriesId, vid, count: items.length, items: items.slice(0, 200),
+        cursor: nextCursor, hasMore: Boolean(nextCursor), total };
+}
+
+
 function parseSearchInteger(value) {
     if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value.trim()))) return null;
     const number = Number(value);
@@ -914,4 +1020,4 @@ function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata
         });
 }
 
-module.exports = { fetchAppPlayUrl, fetchAppSeriesEpisodes, fetchEpisodeDanmaku, parseAppPlayModel, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedAccountLibraryRequest, signedNativePhoneRequest, internationalGorgon, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };
+module.exports = { fetchAppPlayUrl, fetchAppSeriesEpisodes, fetchEpisodeDanmaku, fetchEpisodeComments, parseAppPlayModel, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedAccountLibraryRequest, signedNativePhoneRequest, internationalGorgon, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };

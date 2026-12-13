@@ -25,10 +25,13 @@ struct PlayerScreen: View {
     private let playbackSession: PlaybackRouteSession?
     private let onOpenSeries: (() -> Void)?
     private let onTransitionFrameConsumed: ((UUID) -> Void)?
+    private let related: [Series]
     @State private var showingEpisodes = false
     @State private var showingMore = false
+    @State private var showingComments = false
     @StateObject private var pip = PictureInPictureController()
     @StateObject private var danmaku = DanmakuController()
+    @StateObject private var comments = CommentsController()
     @AppStorage("danmaku.enabled.v1") private var danmakuEnabled = false
     @AppStorage("danmaku.fontScale.v1") private var danmakuFontScale = 1.0
     @AppStorage("danmaku.opacity.v1") private var danmakuOpacity = 0.9
@@ -64,7 +67,8 @@ struct PlayerScreen: View {
          isPreview: Bool = false, onOpenSeries: (() -> Void)? = nil,
          transitionFrame: PlaybackTransitionFrame? = nil, onTransitionFrameConsumed: ((UUID) -> Void)? = nil,
          handoff: PreviewPlaybackHandoff? = nil, handoffContext: PlaybackHandoffEligibility.Context? = nil,
-         sceneActive: Bool = true, retainedModel: PlayerModel? = nil, session: PlaybackRouteSession? = nil) {
+         sceneActive: Bool = true, retainedModel: PlayerModel? = nil, session: PlaybackRouteSession? = nil,
+         related: [Series] = []) {
         self.onClose = onClose
         self.onSeriesSwipe = onSeriesSwipe
         self.isPreview = isPreview
@@ -72,6 +76,9 @@ struct PlayerScreen: View {
         self.playbackSession = session
         self.onOpenSeries = onOpenSeries
         self.onTransitionFrameConsumed = onTransitionFrameConsumed
+        // Related works are only shown off the preview feed, where the user is watching
+        // the full series and the detail metadata has been loaded.
+        self.related = isPreview ? [] : related
         _transitionFrame = State(initialValue: transitionFrame?.matches(seriesID: series.id,
             episodeID: retainedModel?.currentEpisode?.id ?? initialEpisodeID,
             seconds: retainedModel?.elapsed ?? resumeSeconds) == true ? transitionFrame : nil)
@@ -271,6 +278,12 @@ struct PlayerScreen: View {
                             danmakuOpacity: $danmakuOpacity, danmakuDensity: $danmakuDensity,
                             danmakuSpeed: $danmakuSpeed, onDanmakuEnabledChange: { reloadDanmaku() })
         }
+        .sheet(isPresented: $showingComments) {
+            CommentsSheet(controller: comments, related: related)
+        }
+        .onChange(of: model.currentEpisode?.id) { _, _ in
+            if showingComments { reloadComments() }
+        }
     }
 
     @ToolbarContentBuilder
@@ -327,6 +340,12 @@ struct PlayerScreen: View {
                 }
                 .accessibilityValue(danmakuEnabled ? "開" : "關")
                 .accessibilityIdentifier("player.danmaku")
+                Button {
+                    reloadComments()
+                    showingComments = true
+                    showControls()
+                } label: { Label("評論", systemImage: "bubble.left.and.text.bubble.right") }
+                    .accessibilityIdentifier("player.comments")
                 if pip.isSupported {
                     Button {
                         pip.toggle()
@@ -386,6 +405,11 @@ struct PlayerScreen: View {
     private func reloadDanmaku() {
         guard danmakuEnabled, !isPreview, let episode = model.currentEpisode else { return }
         danmaku.ensureLoaded(seriesID: model.series.id, vid: episode.id, durationMs: Int(max(0, model.duration) * 1000))
+    }
+
+    private func reloadComments() {
+        guard !isPreview, let episode = model.currentEpisode else { return }
+        comments.ensureLoaded(seriesID: model.series.id, vid: episode.id)
     }
 
     private func viewingRegion(_ geometry: GeometryProxy) -> CGRect {

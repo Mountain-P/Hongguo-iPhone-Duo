@@ -145,7 +145,8 @@ struct DetailView: View {
             }) {
                 PlayerScreen(series: item.detail.series, episodes: item.detail.episodes, initialEpisodeID: item.episode.id,
                              resumeSeconds: item.seconds, service: item.service, onProgress: item.onProgress,
-                             onClose: dismissPlayback, retainedModel: retained, session: item.session)
+                             onClose: dismissPlayback, retainedModel: retained, session: item.session,
+                             related: item.detail.discovery?.related ?? [])
                     .id(item.id)
             }
         }
