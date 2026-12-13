@@ -16,6 +16,7 @@ AI 生成短劇、番茄小說文字下載器、純發佈頁、桌面 UI 殼一�
 
 | 優先 | Repo | 語言 | 關注點 | 基準線（baseline）SHA / 日期 |
 |---|---|---|---|---|
+| 主要 | [`OOIUa/hongguo-ios`](https://github.com/OOIUa/hongguo-ios) | Swift | 和我們同為 iOS Swift 實作，最貼近：播放 / 簽章 / 評論 / 彈幕可直接對照，常與 android 版同步（commit 會互相引用） | `751ba10716a2` · 2026-12-13 |
 | 主要 | [`OOIUa/hongguo-android`](https://github.com/OOIUa/hongguo-android) | Kotlin | 評論 / 彈幕 / 登入 / 播放簽章協定（我們當初比對 `EpisodeCommentProtocol` 的來源） | `d9569a23c70f` · 2026-12-13 |
 | 簽章 | [`buding9527/fqnovel-unidbg`](https://github.com/buding9527/fqnovel-unidbg) | Java | unidbg 模擬 so 庫產生簽章（x-argus / x-gorgon / x-ladon 那套） | `d9b77c7cc032` · 2025-08-17（休眠） |
 | 端點 | [`rudo-rs/fqnovel-api`](https://github.com/rudo-rs/fqnovel-api) | Rust | FQNovel API 端點 / device register / aid | `b45b2f03261f` · 2024-09-13（休眠） |
