@@ -20,9 +20,18 @@ public final class NativeMediaAssetLoader: NSObject, AVAssetResourceLoaderDelega
         private var end = 0
         var hasPendingRange: Bool { next < end }
 
-        mutating func extend(after cursor: Int, totalLength: Int, memoryOnly: Bool = false, playbackRate: Float = 1, duration: Double? = nil) {
-            let windowBytes = memoryOnly ? Self.memoryWindowBytes(playbackRate: playbackRate) : PlaybackReadAheadBudget.bytes(totalLength: totalLength, duration: duration, rate: playbackRate,
-                wallSeconds: 45, minimum: Self.diskWindowBytes, maximum: 64 * 1024 * 1024)
+        mutating func extend(after cursor: Int, totalLength: Int, memoryOnly: Bool = false, cacheToEnd: Bool = false, playbackRate: Float = 1, duration: Double? = nil) {
+            let windowBytes: Int
+            if cacheToEnd && !memoryOnly {
+                // Whole-item caching walks every remaining byte into the disk cache
+                // so the current episode plays without any further network reads.
+                windowBytes = totalLength - cursor
+            } else if memoryOnly {
+                windowBytes = Self.memoryWindowBytes(playbackRate: playbackRate)
+            } else {
+                windowBytes = PlaybackReadAheadBudget.bytes(totalLength: totalLength, duration: duration, rate: playbackRate,
+                    wallSeconds: 45, minimum: Self.diskWindowBytes, maximum: 64 * 1024 * 1024)
+            }
             let limit = cursor + min(windowBytes, totalLength - cursor)
             end = memoryOnly && limit < totalLength ? limit / Self.chunkSize * Self.chunkSize : limit
         }
@@ -62,6 +71,7 @@ public final class NativeMediaAssetLoader: NSObject, AVAssetResourceLoaderDelega
     private var stopped = false
     private var readAheadEnabled = false
     private var readAheadMemoryOnly = false
+    private var cacheWholeItem = false
     private var readAheadRate: Float = 1
     private var bufferedWallSeconds: Double = 0
     private var retryReadAheadAfter: Double = 0
@@ -126,6 +136,21 @@ public final class NativeMediaAssetLoader: NSObject, AVAssetResourceLoaderDelega
             let windowChanged = self.usesMemoryReadAhead && previousWindow != ReadAheadWindow.memoryWindowBytes(playbackRate: playbackRate)
             if !enabled || wasMemoryOnly != self.usesMemoryReadAhead || windowChanged { self.cancelReadAhead() }
             if enabled, let cursor = self.lastDemandEnd { self.extendReadAhead(after: cursor) }
+        }
+    }
+
+    /// Fills the entire current item into the disk cache behind the ordinary
+    /// read-ahead window, so the episode finishes downloading while it plays and
+    /// never rebuffers again. Only effective in disk (non-memory-only) read-ahead;
+    /// the active player gates it on network, power and preview policy.
+    public func setFullItemCachingEnabled(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.cacheWholeItem != enabled else { return }
+            self.cacheWholeItem = enabled
+            // Re-plan the window from the current cursor: extending to EOF when
+            // turned on, or clamping back to the budget window when turned off.
+            self.cancelReadAhead()
+            if self.readAheadEnabled, let cursor = self.lastDemandEnd { self.extendReadAhead(after: cursor) }
         }
     }
 
@@ -277,7 +302,8 @@ public final class NativeMediaAssetLoader: NSObject, AVAssetResourceLoaderDelega
         guard readAheadEnabled, !stopped, cursor < stream.totalLength,
               ProcessInfo.processInfo.systemUptime >= retryReadAheadAfter else { return }
         let memoryOnly = usesMemoryReadAhead
-        readAheadWindow.extend(after: cursor, totalLength: stream.totalLength, memoryOnly: memoryOnly, playbackRate: readAheadRate, duration: stream.mediaDuration)
+        readAheadWindow.extend(after: cursor, totalLength: stream.totalLength, memoryOnly: memoryOnly,
+                               cacheToEnd: cacheWholeItem, playbackRate: readAheadRate, duration: stream.mediaDuration)
         readAheadWindow.skipConsumedChunks(before: cursor)
         if readAheadTask == nil {
             guard readAheadWindow.hasPendingRange else { return }

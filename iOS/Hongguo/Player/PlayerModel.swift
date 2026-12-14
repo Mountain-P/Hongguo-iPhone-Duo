@@ -209,6 +209,14 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         loaderReadAheadEnabled = enabled
         loaderReadAheadMemoryOnly = memoryOnly
         loaderReadAheadRate = rate
+        // Download the whole episode behind the read-ahead window during disk-mode
+        // formal playback, so a 2x watch never rebuffers once it has been cached.
+        // Preview trials and memory-only (unmetered-off / low-power) stay bounded.
+        let cacheWholeItem = enabled && !memoryOnly && !isPreview
+        if loaderFullItemCaching != cacheWholeItem {
+            progressiveLoader?.setFullItemCachingEnabled(cacheWholeItem)
+            loaderFullItemCaching = cacheWholeItem
+        }
         traceBufferPolicy()
     }
 
@@ -583,6 +591,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     private var loaderReadAheadEnabled = false
     private var loaderReadAheadMemoryOnly = false
     private var loaderReadAheadRate: Float = 1
+    private var loaderFullItemCaching = false
 
     init(series: Series, episodes: [Episode], initialEpisodeID: String, resumeSeconds: Double,
          service: any CatalogService, onProgress: @escaping (Episode, Double, Double) -> Void,
