@@ -142,12 +142,30 @@ public struct NativeCatalogService: CatalogService {
         try validateID(episodeID)
         try Task.checkCancellation()
         if let saved = await offlinePlayback?.source(seriesID: seriesID, episodeID: episodeID) { return saved }
-        let entry: NativeCatalogEntry
-        if let cached = await cache.entry(for: seriesID) { entry = cached }
-        else { entry = try await loadDetail(id: seriesID) }
+        var entry: NativeCatalogEntry
+        let fromCache: Bool
+        if let cached = await cache.entry(for: seriesID) { entry = cached; fromCache = true }
+        else { entry = try await loadDetail(id: seriesID); fromCache = false }
         // Never resolve an arbitrary vid under a different series or infer it from a search card.
-        guard entry.detail.series.id == seriesID,
-              entry.detail.episodes.contains(where: { $0.id == episodeID }) else { throw CatalogError.invalidID }
+        guard entry.detail.series.id == seriesID else { throw CatalogError.invalidID }
+        if !entry.detail.episodes.contains(where: { $0.id == episodeID }) {
+            // A cached selector can be a transiently collapsed preview subset: an
+            // earlier resolve whose App episode API timed out falls back to the
+            // website's short public list and caches it for the full lifetime, so
+            // the later episodes briefly report an invalid ID and a plain reload
+            // (which only refreshes the media URL) cannot recover them. The caller
+            // already holds a vid from a validated listing, so re-resolve the full
+            // run once from the network before rejecting it. A freshly loaded list
+            // that still lacks the vid is treated as genuinely invalid.
+            guard fromCache else { throw CatalogError.invalidID }
+            try Task.checkCancellation()
+            let refreshed = try await loadDetail(id: seriesID)
+            guard refreshed.detail.series.id == seriesID,
+                  refreshed.detail.episodes.contains(where: { $0.id == episodeID }) else {
+                throw CatalogError.invalidID
+            }
+            entry = refreshed
+        }
         try Task.checkCancellation()
         let source: PlaybackSource
         do {

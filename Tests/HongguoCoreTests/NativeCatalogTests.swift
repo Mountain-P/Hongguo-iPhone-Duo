@@ -20,6 +20,21 @@ private actor NativeCatalogueTransport: HTTPTransport {
     }
 }
 
+/// Returns one body on the first request and another on every later request,
+/// so a test can model a transiently collapsed selector that recovers its full
+/// run on a re-resolution.
+private actor TwoStageCatalogueTransport: HTTPTransport {
+    let first: Data
+    let rest: Data
+    private(set) var requests: [URLRequest] = []
+    init(first: String, rest: String) { self.first = Data(first.utf8); self.rest = Data(rest.utf8) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let body = requests.count == 1 ? first : rest
+        return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+    }
+}
+
 private actor NativePreparationRecorder {
     struct Call: Equatable, Sendable { let episodeID: String; let contentType: String; let fresh: Bool }
     private(set) var calls: [Call] = []
@@ -362,6 +377,46 @@ struct NativeCatalogTests {
     }
 
     @Test
+    func collapsedCachedSelectorMissingTheVidReResolvesTheFullRunOnceThenPlays() async throws {
+        // The first resolution returns a short preview list (as happens when the
+        // App episode API transiently fails); a later resolution returns the full run.
+        let short = try nativeCatalogueHTML(episodes: ["200", "201"], accessible: 2)
+        let full = try nativeCatalogueHTML(episodes: ["200", "201", "202", "203"], accessible: 4)
+        let transport = TwoStageCatalogueTransport(first: short, rest: full)
+        let recorder = NativePreparationRecorder()
+        let service = NativeCatalogService(transport: transport) { episodeID, contentType, fresh in
+            await recorder.prepare(episodeID: episodeID, contentType: contentType, fresh: fresh)
+        }
+        // Warm the cache with the collapsed selector.
+        #expect(try await service.detail(id: "100").episodes.map(\.id) == ["200", "201"])
+        // A later episode the cached subset omits must trigger a single network
+        // re-resolution of the full list and then play, not report an invalid ID.
+        let source = try await service.playback(seriesID: "100", episodeID: "203", fresh: false)
+        #expect(source.url.isFileURL)
+        #expect(await recorder.calls == [.init(episodeID: "203", contentType: "1004", fresh: false)])
+        #expect(await transport.requests.count == 2)
+        // The recovered full list is cached, so the next late episode needs no further fetch.
+        _ = try await service.playback(seriesID: "100", episodeID: "202", fresh: false)
+        #expect(await transport.requests.count == 2)
+    }
+
+    @Test
+    func aGenuinelyUnknownVidStillReportsInvalidIDAfterASingleReResolution() async throws {
+        let transport = NativeCatalogueTransport(body: try nativeCatalogueHTML(episodes: ["200", "201"], accessible: 2))
+        let recorder = NativePreparationRecorder()
+        let service = NativeCatalogService(transport: transport) { episodeID, contentType, fresh in
+            await recorder.prepare(episodeID: episodeID, contentType: contentType, fresh: fresh)
+        }
+        _ = try await service.detail(id: "100")
+        await #expect(throws: CatalogError.invalidID) {
+            try await service.playback(seriesID: "100", episodeID: "999", fresh: false)
+        }
+        #expect(await recorder.calls.isEmpty)
+        // One cached read plus exactly one network re-resolution, then it gives up.
+        #expect(await transport.requests.count == 2)
+    }
+
+    @Test
     func nativePlaybackBindsVidAndContentTypeBeforeResolution() async throws {
         let recorder = NativePreparationRecorder()
         let transport = NativeCatalogueTransport(body: try nativeCatalogueHTML(contentType: "1005"))
@@ -535,16 +590,17 @@ struct NativeCatalogTests {
             _ = try await saver.playback(seriesID: "100", episodeID: "888", fresh: true)
             Issue.record("A quality copy prepared an episode outside the validated detail")
         } catch { #expect(error as? CatalogError == .invalidID) }
-        #expect(await transport.requests.count == 1)
+        // The missing vid re-resolves the cached selector once before rejecting.
+        #expect(await transport.requests.count == 2)
         do {
             _ = try await saver.playback(seriesID: "999", episodeID: "200", fresh: true)
             Issue.record("A quality copy accepted a different series' response")
         } catch { #expect(error as? CatalogError == .malformedResponse) }
-        #expect(await transport.requests.count == 2)
+        #expect(await transport.requests.count == 3)
         #expect(await recorder.calls.isEmpty)
         // The failed copy requests do not remove or alter the original binding.
         _ = try await original.playback(seriesID: "100", episodeID: "200", fresh: false)
-        #expect(await transport.requests.count == 2)
+        #expect(await transport.requests.count == 3)
         #expect(await recorder.calls == [.init(episodeID: "200", contentType: "1004", fresh: false)])
     }
 
