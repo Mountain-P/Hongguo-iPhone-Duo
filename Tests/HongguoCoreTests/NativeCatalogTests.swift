@@ -417,6 +417,30 @@ struct NativeCatalogTests {
     }
 
     @Test
+    func episodeWarmerResolvesEachPlannedUpcomingEpisodeOnceAndDedupesAndCancels() async throws {
+        let transport = NativeCatalogueTransport(body: try nativeCatalogueHTML(episodes: ["200", "201", "202", "203"], accessible: 4))
+        let recorder = NativePreparationRecorder()
+        // The recorder returns a file URL, which the warmer treats as already staged
+        // and does not walk, so this exercises the plan orchestration deterministically.
+        let service = NativeCatalogService(transport: transport) { episodeID, contentType, fresh in
+            await recorder.prepare(episodeID: episodeID, contentType: contentType, fresh: fresh)
+        }
+        let warmer = NativeEpisodeCacheWarmer()
+        await warmer.warm(episodeIDs: ["202", "203"], seriesID: "100", service: service, allowed: true, rate: 2)
+        await warmer.waitUntilIdle()
+        #expect(await recorder.calls.map(\.episodeID) == ["202", "203"])
+        #expect(await recorder.calls.allSatisfy { $0.fresh == false })
+        // Re-planning the same upcoming list does not resolve the episodes again.
+        await warmer.warm(episodeIDs: ["202", "203"], seriesID: "100", service: service, allowed: true, rate: 2)
+        await warmer.waitUntilIdle()
+        #expect(await recorder.calls.count == 2)
+        // A disallowed policy cancels and resolves nothing further.
+        await warmer.warm(episodeIDs: ["203"], seriesID: "100", service: service, allowed: false, rate: 2)
+        await warmer.waitUntilIdle()
+        #expect(await recorder.calls.count == 2)
+    }
+
+    @Test
     func nativePlaybackBindsVidAndContentTypeBeforeResolution() async throws {
         let recorder = NativePreparationRecorder()
         let transport = NativeCatalogueTransport(body: try nativeCatalogueHTML(contentType: "1005"))

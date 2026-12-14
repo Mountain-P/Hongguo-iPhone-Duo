@@ -583,6 +583,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     private var qualityGeneration = UUID()
     private var pendingFormalActivation = false
     private let nextPrefetcher = NativePlaybackPrefetch()
+    private let nextEpisodeWarmer = NativeEpisodeCacheWarmer()
     private var nextPrefetchState = EpisodePrefetchState()
     private var nextPrefetchTask: Task<Void, Never>?
     private var nextPrefetchToken = UUID()
@@ -1259,7 +1260,24 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
                     self.traceHealth("next opening preparation failed")
                 }
             }
+            // Behind the instant-start opening, fully download the next couple of
+            // episodes to disk so continuing to watch never rebuffers.
+            startUpcomingEpisodeCaching()
         }
+    }
+
+    /// The next up-to-N available episodes after the current one, in order.
+    private func upcomingEpisodeIDs(limit: Int) -> [String] {
+        guard let currentEpisode, let index = episodes.firstIndex(where: { $0.id == currentEpisode.id }) else { return [] }
+        return Array(episodes.dropFirst(index + 1).lazy.filter(\.isAvailable).prefix(limit).map(\.id))
+    }
+
+    private func startUpcomingEpisodeCaching() {
+        guard let native = service as? NativeCatalogService else { return }
+        let plan = upcomingEpisodeIDs(limit: 2)
+        guard !plan.isEmpty else { return }
+        let seriesID = series.id, rate = effectiveSpeed, warmer = nextEpisodeWarmer
+        Task { await warmer.warm(episodeIDs: plan, seriesID: seriesID, service: native, allowed: true, rate: rate) }
     }
 
     private func traceNextOpeningWindow(_ event: String) {
@@ -1281,6 +1299,8 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         nextPrefetchToken = UUID()
         nextPrefetchTask?.cancel()
         nextPrefetchTask = nil
+        let warmer = nextEpisodeWarmer
+        Task { await warmer.cancel() }
     }
 
     private func mediaFailure(_ error: (any Error)?) async -> (any Error)? {
