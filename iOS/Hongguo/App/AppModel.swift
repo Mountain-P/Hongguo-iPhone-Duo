@@ -4,25 +4,9 @@ import Security
 import Combine
 import HongguoCore
 
-enum CatalogSource: String, CaseIterable, Identifiable {
-    case website, bridge
-    var id: String { rawValue }
-    var title: String { self == .website ? "內建目錄" : "自訂服務目錄" }
-    var libraryNamespace: String { self == .website ? "direct" : "bridge" }
-}
-
-enum PlaybackMode: String, CaseIterable, Identifiable {
-    case native, bridge
-    var id: String { rawValue }
-    var title: String { self == .native ? "內建播放" : "自訂播放服務" }
-}
-
 @MainActor
 final class AppModel: ObservableObject {
-    @Published private(set) var catalogSource: CatalogSource
-    @Published private(set) var playbackMode: PlaybackMode
     @Published private(set) var nativePlaybackQuality: NativePlaybackQuality
-    @Published private(set) var serverURL: String
     @Published private(set) var revision = UUID()
     @Published var searchHistory: [String]
     @Published private(set) var recommendationPreferences: RecommendationPreferences
@@ -33,6 +17,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var topicPreferenceContextID = UUID()
     @Published var isImmersivePlayback = false
     @Published var isImmersivePreview = false
+    let downloads = OfflineDownloadModel()
     private let defaults = UserDefaults.standard
     private let library = AccountLibraryController()
     private var libraryObservation: AnyCancellable?
@@ -55,7 +40,7 @@ final class AppModel: ObservableObject {
     /// Ranking and preview sessions also distinguish the selected catalogue.
     /// The formal library keeps its existing playback-source key.
     var recommendationScope: LibraryScope {
-        .init(owner: selectedLibraryOwner, sourceID: libraryKey + ".catalog." + catalogSource.rawValue)
+        .init(owner: selectedLibraryOwner, sourceID: libraryKey + ".catalog.website")
     }
     /// Capture at a new batch/refresh boundary. No progress tick changes a catalogue revision.
     var recommendationProfile: PersonalizedRecommendationProfile {
@@ -86,18 +71,12 @@ final class AppModel: ObservableObject {
     var retryRequiredSyncCount: Int { library.retryRequiredCount }
     var accountNeedsLogin: Bool { library.needsLogin }
     var libraryCoverageText: String? { library.coverageText }
-    var canUseAccountLibrary: Bool { playbackMode == .native && hasAccount }
+    /// Playback is always the on-device native path, which supports a signed-in account.
+    var supportsAccountPlayback: Bool { true }
+    var canUseAccountLibrary: Bool { hasAccount }
 
     init() {
-        let initialPlayback = UserDefaults.standard.string(forKey: "playbackMode").flatMap(PlaybackMode.init(rawValue:)) ?? .native
-        playbackMode = initialPlayback
         nativePlaybackQuality = NativePlaybackQualityStore.shared.load()
-        let savedCatalog = UserDefaults.standard.string(forKey: "catalogSource")
-        let legacyMode = UserDefaults.standard.string(forKey: "contentMode")
-        catalogSource = savedCatalog.flatMap(CatalogSource.init(rawValue:))
-            ?? (legacyMode == "bridge" ? .bridge : .website)
-        if initialPlayback == .native { catalogSource = .website }
-        serverURL = UserDefaults.standard.string(forKey: "serverURL") ?? ""
         searchHistory = UserDefaults.standard.stringArray(forKey: "searchHistory") ?? []
         let preferenceData = UserDefaults.standard.data(forKey: "recommendationPreferences.v1")
         recommendationPreferences = preferenceData.flatMap { data in
@@ -108,72 +87,42 @@ final class AppModel: ObservableObject {
         // This publisher supplies the incoming owner before the controller updates its property.
         // Clear the previous owner's choices synchronously, then load the captured new scope.
         topicOwnerObservation = library.$selectedOwner.removeDuplicates().sink { [weak self] owner in
+            self?.downloads.scope = OfflinePlaybackAccess.scope(for: owner)
             self?.reloadTopicPreferences(owner: owner)
         }
         restoreLibrary()
     }
 
     private var libraryKey: String {
-        let origin = playbackMode == .native ? "public" : serverURL
-        let digest = SHA256.hash(data: Data(origin.utf8)).map { String(format: "%02x", $0) }.joined()
-        return "library.v1.\(playbackMode == .native ? "direct" : "bridge").\(digest)"
+        // Native playback keeps the historical "direct"/"public" namespace so an
+        // existing library and watch history remain addressable after this update.
+        let digest = SHA256.hash(data: Data("public".utf8)).map { String(format: "%02x", $0) }.joined()
+        return "library.v1.direct.\(digest)"
     }
 
-    var isPlaybackConfigured: Bool { playbackMode == .native || !serverURL.isEmpty }
+    var isPlaybackConfigured: Bool { true }
 
     func catalogService() throws -> any CatalogService {
-        if catalogSource == .website { return NativeCatalogService(quality: nativePlaybackQuality) }
-        return try playbackService()
+        NativeCatalogService(quality: nativePlaybackQuality)
     }
 
     func previewCatalogService() throws -> any CatalogService {
-        if catalogSource == .website {
-            let category = recommendationPreferences.category
-            return RecommendationDiscoveryService(base: NativeCatalogService(category: category, quality: nativePlaybackQuality), category: category)
-        }
-        return try playbackService()
+        let category = recommendationPreferences.category
+        return RecommendationDiscoveryService(base: NativeCatalogService(category: category, quality: nativePlaybackQuality), category: category)
     }
 
     func playbackService() throws -> any CatalogService {
-        if playbackMode == .native { return NativeCatalogService(quality: nativePlaybackQuality) }
-        guard !serverURL.isEmpty else { throw AppError.message("請先設定播放服務，才能查詢可選集數與播放影片。") }
-        return BridgeService(configuration: try ServerConfiguration(baseURL: serverURL, token: token(for: serverURL)))
+        let offline = OfflinePlaybackAccess(scope: OfflinePlaybackAccess.scope(for: selectedLibraryOwner)) { [downloads] in
+            await downloads.storageForPlayback()
+        }
+        return NativeCatalogService(quality: nativePlaybackQuality, offlinePlayback: offline)
     }
 
-    func token(for address: String) -> String { KeychainToken.read(account: address) }
-
-    /// Verify the bridge contract before any URL/token is persisted. Cancellation leaves the existing configuration intact.
-    func connect(address: String, token: String, catalogSource: CatalogSource) async throws -> Int {
-        let configuration = try ServerConfiguration(baseURL: address, token: token)
-        let count = try await BridgeService(configuration: configuration).verifyConnection()
-        try Task.checkCancellation()
-        let normalized = configuration.baseURL.absoluteString
-        try KeychainToken.save(configuration.token, account: normalized)
-        self.serverURL = normalized
-        self.catalogSource = catalogSource
-        self.playbackMode = .bridge
-        defaults.set(PlaybackMode.bridge.rawValue, forKey: "playbackMode")
-        defaults.set(catalogSource.rawValue, forKey: "catalogSource")
-        defaults.set(normalized, forKey: "serverURL")
-        restoreLibrary()
-        revision = UUID()
-        return count
-    }
-
-    func useWebsiteCatalog() {
-        catalogSource = .website
-        defaults.set(CatalogSource.website.rawValue, forKey: "catalogSource")
-        restoreLibrary()
-        revision = UUID()
-    }
-
-    func useNativePlayback() {
-        playbackMode = .native
-        catalogSource = .website
-        defaults.set(PlaybackMode.native.rawValue, forKey: "playbackMode")
-        defaults.set(CatalogSource.website.rawValue, forKey: "catalogSource")
-        restoreLibrary()
-        revision = UUID()
+    static func downloadForCurrentRoute(item: OfflineDownloadItem, destination: URL, maximumBytes: Int64,
+                                        progress: @escaping OfflineDownloads.Progress) async throws {
+        let report: @Sendable (Int64, Int64?) -> Void = { bytes, total in Task { await progress(bytes, total) } }
+        try await NativeCatalogService().downloadOffline(seriesID: item.key.seriesID, episodeID: item.key.episodeID,
+            to: destination, maximumBytes: maximumBytes, progress: report)
     }
 
     func setNativePlaybackQuality(_ quality: NativePlaybackQuality) {
@@ -347,36 +296,7 @@ final class AppModel: ObservableObject {
     }
 
     private func restoreLibrary() {
-        library.selectSource(libraryKey, legacy: defaults.data(forKey: libraryKey), allowsAccount: playbackMode == .native)
+        library.selectSource(libraryKey, legacy: defaults.data(forKey: libraryKey), allowsAccount: supportsAccountPlayback)
         reloadTopicPreferences()
-    }
-}
-
-private enum KeychainToken {
-    static func read(account: String) -> String {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "tw.mountainp.hongguo.bridge", kSecAttrAccount as String: account,
-            kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
-        var value: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &value) == errSecSuccess, let data = value as? Data else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-
-    static func save(_ token: String, account: String) throws {
-        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: "tw.mountainp.hongguo.bridge", kSecAttrAccount as String: account]
-        if token.isEmpty {
-            let status = SecItemDelete(query as CFDictionary)
-            guard status == errSecSuccess || status == errSecItemNotFound else { throw AppError.message("無法更新服務口令。") }
-            return
-        }
-        let attributes: [String: Any] = [kSecValueData as String: Data(token.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
-        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
-            var item = query
-            attributes.forEach { item[$0.key] = $0.value }
-            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw AppError.message("無法將口令儲存到鑰匙圈。") }
-        } else if status != errSecSuccess { throw AppError.message("無法更新鑰匙圈口令。") }
     }
 }

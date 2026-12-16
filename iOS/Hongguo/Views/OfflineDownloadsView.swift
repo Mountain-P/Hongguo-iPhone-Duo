@@ -4,9 +4,9 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class OfflineDownloadModel: ObservableObject {
-    static let scope = "native.public.v1"
-
-    @Published private(set) var items: [OfflineDownloadItem] = []
+    @Published var scope = OfflinePlaybackAccess.scope(for: .guest)
+    @Published private var allItems: [OfflineDownloadItem] = []
+    var items: [OfflineDownloadItem] { allItems.filter { $0.key.scope == scope || $0.isImportedVideo } }
     @Published private(set) var isReady = false
     @Published private(set) var storageUnavailable = false
     @Published private(set) var isImporting = false
@@ -14,6 +14,7 @@ final class OfflineDownloadModel: ObservableObject {
     @Published var error: String?
 
     private var storage: OfflineDownloads?
+    private var opening: Task<OfflineDownloads, any Error>?
     private var observation: Task<Void, Never>?
     private var progressWrite: Task<Void, Never>?
     private let openStorage: @Sendable () throws -> OfflineDownloads
@@ -23,8 +24,8 @@ final class OfflineDownloadModel: ObservableObject {
                                                    appropriateFor: nil, create: true)
             .appendingPathComponent("OfflineEpisodes.v1", isDirectory: true)
         return try OfflineDownloads(directory: directory) { item, destination, maximumBytes, progress in
-            try await NativeCatalogService().downloadOffline(seriesID: item.key.seriesID, episodeID: item.key.episodeID,
-                to: destination, maximumBytes: maximumBytes, progress: progress)
+            try await AppModel.downloadForCurrentRoute(item: item, destination: destination,
+                                                       maximumBytes: maximumBytes, progress: progress)
         }
     }) {
         self.openStorage = openStorage
@@ -32,28 +33,33 @@ final class OfflineDownloadModel: ObservableObject {
 
     deinit { observation?.cancel() }
 
+    private func loadStorage() async throws -> OfflineDownloads {
+        if let storage { return storage }
+        if let opening { return try await opening.value }
+        let open = openStorage
+        let task = Task.detached(priority: .utility) { try open() }
+        opening = task
+        defer { opening = nil }
+        let result = try await task.value
+        storage = result
+        return result
+    }
+
+    func storageForPlayback() async -> OfflineDownloads? { try? await loadStorage() }
+
     func startObserving() {
         guard observation == nil else { return }
         if storageUnavailable { error = nil }
         storageUnavailable = false
-        let openStorage = self.openStorage
-        let existing = storage
         observation = Task { [weak self] in
             defer { self?.observation = nil }
             do {
-                let library: OfflineDownloads
-                if let existing { library = existing }
-                else {
-                    library = try await Task.detached(priority: .utility) { try openStorage() }.value
-                    self?.storage = library
-                }
+                guard let library = try await self?.loadStorage() else { return }
                 let updates = await library.updates()
                 await library.start()
                 for await current in updates {
-                    self?.items = current.filter {
-                        $0.key.scope == Self.scope || $0.key.scope == OfflineDownloads.importedScope
-                    }
-                    self?.isReady = true
+                    self?.allItems = current
+                    if self?.isReady == false { self?.isReady = true }
                 }
             } catch {
                 self?.storageUnavailable = true
@@ -63,18 +69,18 @@ final class OfflineDownloadModel: ObservableObject {
     }
 
     func item(seriesID: String, episodeID: String) -> OfflineDownloadItem? {
-        items.first { $0.key.scope == Self.scope && $0.key.seriesID == seriesID && $0.key.episodeID == episodeID }
+        items.first { $0.key.scope == scope && $0.key.seriesID == seriesID && $0.key.episodeID == episodeID }
     }
 
-    func enqueue(series: Series, episodes: [Episode]) async -> Bool {
+    func enqueue(catalog: SeriesDetail, episodes: [Episode]) async -> Bool {
         guard let storage else { return false }
         do {
             let entries = episodes.filter(\.isAvailable).map { episode in
-                let key = OfflineDownloadKey(scope: Self.scope, seriesID: series.id, episodeID: episode.id)
-                return OfflineDownloadItem(key: key, seriesTitle: series.title, episodeNumber: episode.number,
+                let key = OfflineDownloadKey(scope: scope, seriesID: catalog.series.id, episodeID: episode.id)
+                return OfflineDownloadItem(key: key, seriesTitle: catalog.series.title, episodeNumber: episode.number,
                                            episodeTitle: episode.title)
             }
-            try await storage.enqueue(entries)
+            try await storage.enqueue(entries, catalog: catalog)
             return true
         } catch {
             report(error)
@@ -82,7 +88,10 @@ final class OfflineDownloadModel: ObservableObject {
         }
     }
 
+    private func visible(_ key: OfflineDownloadKey) -> Bool { key.scope == scope || key.scope == OfflineDownloads.importedScope }
+
     func cancel(_ key: OfflineDownloadKey) async {
+        guard visible(key) else { return }
         do { try await storage?.cancel(key) }
         catch { report(error) }
     }
@@ -113,6 +122,7 @@ final class OfflineDownloadModel: ObservableObject {
     }
 
     func retry(_ key: OfflineDownloadKey) async {
+        guard visible(key) else { return }
         do { try await storage?.retry(key) }
         catch { report(error) }
     }
@@ -122,21 +132,19 @@ final class OfflineDownloadModel: ObservableObject {
         isRetryingFailed = true
         defer { isRetryingFailed = false }
         do {
-            try await storage.retryFailed(keys)
+            try await storage.retryFailed(keys.filter(visible))
             // Refresh before enabling the button again, even if the observer has not delivered yet.
-            items = await storage.snapshot().filter {
-                $0.key.scope == Self.scope || $0.key.scope == OfflineDownloads.importedScope
-            }
+            allItems = await storage.snapshot()
         } catch { report(error) }
     }
 
     func delete(_ keys: [OfflineDownloadKey]) async {
-        do { try await storage?.delete(keys) }
+        do { try await storage?.delete(keys.filter(visible)) }
         catch { report(error) }
     }
 
     func deleteSeries(scope: String, id: String) async -> Bool {
-        guard let storage else { return false }
+        guard scope == self.scope, let storage else { return false }
         do {
             try await storage.deleteSeries(scope: scope, seriesID: id)
             return true
@@ -146,15 +154,17 @@ final class OfflineDownloadModel: ObservableObject {
         }
     }
 
-    func playback(_ item: OfflineDownloadItem) async -> OfflinePlaybackRoute? {
-        guard let storage else { return nil }
+    func playback(_ item: OfflineDownloadItem, continuingSeries: Bool = false) async -> OfflinePlaybackRoute? {
+        guard visible(item.key), let storage else { return nil }
         // Wait for the last progress write when reopening immediately after close.
         await progressWrite?.value
         let snapshot = await storage.snapshot()
+        guard visible(item.key) else { return nil }
         let saved = snapshot.filter {
             $0.key.seriesID == item.key.seriesID && $0.key.scope == item.key.scope && $0.state == .completed
         }
-        guard let selected = saved.first(where: { $0.key == item.key }) else {
+        let target = continuingSeries ? OfflineDownloadItem.nextToWatch(in: saved) : saved.first { $0.key == item.key }
+        guard let selected = target else {
             error = OfflinePlaybackError.missingFile(in: item.key.scope).errorDescription
             return nil
         }
@@ -163,7 +173,7 @@ final class OfflineDownloadModel: ObservableObject {
         }.map { Episode(id: $0.key.episodeID, number: $0.episodeNumber, title: $0.episodeTitle) }
         let detail = SeriesDetail(series: .init(id: item.key.seriesID, title: item.seriesTitle), episodes: episodes)
         let resume = selected.isFinishedOffline ? 0 : selected.position
-        return OfflinePlaybackRoute(detail: detail, episodeID: item.key.episodeID, resume: resume,
+        return OfflinePlaybackRoute(detail: detail, episodeID: selected.key.episodeID, resume: resume,
             service: OfflinePlaybackService(detail: detail, scope: item.key.scope, storage: storage)) {
                 [weak self] episode, position, duration in
                 let key = OfflineDownloadKey(scope: item.key.scope, seriesID: item.key.seriesID, episodeID: episode.id)
@@ -240,7 +250,7 @@ struct OfflineEpisodeSelectionView: View {
 
     var body: some View {
         let existingIDs = Set(downloads.items.lazy.filter {
-            $0.key.scope == OfflineDownloadModel.scope && $0.key.seriesID == detail.series.id
+            $0.key.scope == downloads.scope && $0.key.seriesID == detail.series.id
         }.map(\.key.episodeID))
         let selectableIDs = Set(detail.episodes.lazy.filter { $0.isAvailable && !existingIDs.contains($0.id) }.map(\.id))
         let selectedIDs = selected.intersection(selectableIDs)
@@ -301,7 +311,7 @@ struct OfflineEpisodeSelectionView: View {
                         let episodes = detail.episodes.filter { selectedIDs.contains($0.id) }
                         submitting = true
                         Task {
-                            if await downloads.enqueue(series: detail.series, episodes: episodes) { dismiss() }
+                            if await downloads.enqueue(catalog: detail, episodes: episodes) { dismiss() }
                             submitting = false
                         }
                     }
@@ -324,8 +334,13 @@ struct OfflineDownloadsView: View {
     @EnvironmentObject private var downloads: OfflineDownloadModel
     @State private var pendingSeriesDeletion: OfflineDownloadGroup?
     @State private var showingImporter = false
+    @State private var search = ""
+    @State private var route: OfflinePlaybackRoute?
+    @State private var opening: OfflineDownloadKey?
 
     var body: some View {
+        let query = SearchText.comparisonKey(String(search.prefix(80)))
+        let groups = groups(matching: query)
         List {
             if !downloads.isReady {
                 if downloads.storageUnavailable {
@@ -342,24 +357,47 @@ struct OfflineDownloadsView: View {
                 ProgressView("正在匯入影片…")
                     .accessibilityIdentifier("offline.import.progress")
             }
-            if let waiting = downloads.items.first(where: { $0.state == .waiting }) {
+            if query.isEmpty, let waiting = downloads.items.first(where: { $0.state == .waiting }) {
                 Section {
                     OfflineDownloadStatus(item: waiting)
                 } footer: {
                     Text("同一來源的待下載集數一起等待，恢復後依序下載；可進入劇集取消個別項目。")
                 }
             }
-            if downloads.items.contains(where: \.canRetryFailedDownload) {
+            if query.isEmpty, downloads.items.contains(where: \.canRetryFailedDownload) {
                 Section {
                     OfflineRetryFailedButton(items: downloads.items, identifier: "offline.retryAllFailed")
                 } footer: {
                     Text("一次重試所有劇集下載失敗或因來源異常暫停的集數。")
                 }
             }
+            if downloads.isReady, !downloads.items.isEmpty, groups.isEmpty {
+                ContentUnavailableView.search(text: search)
+            }
             ForEach(groups) { group in
                 if case let .series(_, seriesID) = group.id {
                     HStack {
                         groupLink(group)
+                        if let start = OfflineDownloadItem.nextToWatch(in: group.items) {
+                            Button {
+                                guard opening == nil else { return }
+                                opening = start.key
+                                Task {
+                                    route = await downloads.playback(start, continuingSeries: true)
+                                    opening = nil
+                                }
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(systemName: "play.circle.fill").font(.title2)
+                                    Text("第 \(start.episodeNumber) 集").font(.caption2)
+                                }
+                                .frame(minWidth: 44, minHeight: 44)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(opening != nil)
+                            .accessibilityLabel("\(group.title)，\(start.canResumeOffline ? "續看" : "播放")第 \(start.episodeNumber) 集")
+                            .accessibilityIdentifier("offline.resumeSeries.\(seriesID)")
+                        }
                         Menu {
                             Button("刪除整部劇", systemImage: "trash", role: .destructive) {
                                 pendingSeriesDeletion = group
@@ -388,6 +426,8 @@ struct OfflineDownloadsView: View {
             }
         }
         .navigationTitle("離線下載")
+        .searchable(text: $search, prompt: "搜尋劇名")
+        .modifier(OfflinePlayerCover(route: $route))
         .toolbar(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -424,10 +464,11 @@ struct OfflineDownloadsView: View {
             }
             .padding(.vertical, 4)
         }
+        .buttonStyle(.borderless)
         .accessibilityIdentifier(group.accessibilityID)
     }
 
-    private var groups: [OfflineDownloadGroup] {
+    private func groups(matching query: String) -> [OfflineDownloadGroup] {
         let grouped = Dictionary(grouping: downloads.items, by: OfflineDownloadGroup.ID.init)
         var seen = Set<OfflineDownloadGroup.ID>()
         var result = [OfflineDownloadGroup]()
@@ -441,7 +482,8 @@ struct OfflineDownloadsView: View {
                 result.append(.init(id: id, items: items))
             }
         }
-        return result
+        guard !query.isEmpty else { return result }
+        return result.filter { SearchText.comparisonKey($0.title).contains(query) }
     }
 }
 
@@ -601,17 +643,7 @@ private struct OfflineDownloadGroupView: View {
         }
         .onChange(of: removableKeys) { _, keys in selection.formIntersection(keys) }
         .modifier(OfflineSeriesDeletionDialog(group: $pendingSeriesDeletion) { dismiss() })
-        .fullScreenCover(item: Binding(get: { route }, set: { if $0 == nil { closePlayback() } })) { item in
-            if let retained = item.session.resolve(make: {
-                PlayerModel(series: item.detail.series, episodes: item.detail.episodes, initialEpisodeID: item.episodeID,
-                            resumeSeconds: item.resume, service: item.service, onProgress: item.onProgress)
-            }) {
-                PlayerScreen(series: item.detail.series, episodes: item.detail.episodes, initialEpisodeID: item.episodeID,
-                    resumeSeconds: item.resume, service: item.service, onProgress: item.onProgress, onClose: closePlayback,
-                    retainedModel: retained, session: item.session)
-                .id(item.id)
-            }
-        }
+        .modifier(OfflinePlayerCover(route: $route))
         .confirmationDialog(groupID == .imported ? "刪除匯入影片？" : "刪除離線下載？",
             isPresented: Binding(get: { pendingDeletion != nil },
             set: { if !$0 { pendingDeletion = nil } }), titleVisibility: .visible, presenting: pendingDeletion) { items in
@@ -636,14 +668,12 @@ private struct OfflineDownloadGroupView: View {
     }
 
     private func seriesActions(_ items: [OfflineDownloadItem]) -> some View {
-        let saved = items.filter { $0.state == .completed }
-        let start = saved.first(where: \.canResumeOffline)
-            ?? saved.first(where: { !$0.isFinishedOffline }) ?? saved.first
+        let start = OfflineDownloadItem.nextToWatch(in: items)
         return Section {
             OfflineRetryFailedButton(items: items, identifier: "offline.retryFailedSeries")
             if let start {
                 Button {
-                    openPlayback(start)
+                    openPlayback(start, continuingSeries: true)
                 } label: {
                     Label(start.canResumeOffline ? "繼續第 \(start.episodeNumber) 集" : "播放第 \(start.episodeNumber) 集",
                           systemImage: "play.fill")
@@ -735,11 +765,30 @@ private struct OfflineDownloadGroupView: View {
         .padding(.vertical, 4)
     }
 
-    private func openPlayback(_ item: OfflineDownloadItem) {
+    private func openPlayback(_ item: OfflineDownloadItem, continuingSeries: Bool = false) {
+        guard opening == nil else { return }
         opening = item.key
         Task {
-            route = await downloads.playback(item)
+            route = await downloads.playback(item, continuingSeries: continuingSeries)
             opening = nil
+        }
+    }
+}
+
+private struct OfflinePlayerCover: ViewModifier {
+    @Binding var route: OfflinePlaybackRoute?
+
+    func body(content: Content) -> some View {
+        content.fullScreenCover(item: Binding(get: { route }, set: { if $0 == nil { closePlayback() } })) { item in
+            if let retained = item.session.resolve(make: {
+                PlayerModel(series: item.detail.series, episodes: item.detail.episodes, initialEpisodeID: item.episodeID,
+                            resumeSeconds: item.resume, service: item.service, onProgress: item.onProgress)
+            }) {
+                PlayerScreen(series: item.detail.series, episodes: item.detail.episodes, initialEpisodeID: item.episodeID,
+                    resumeSeconds: item.resume, service: item.service, onProgress: item.onProgress, onClose: closePlayback,
+                    retainedModel: retained, session: item.session)
+                .id(item.id)
+            }
         }
     }
 
@@ -799,8 +848,6 @@ private struct OfflineDownloadStatus: View {
 private extension OfflineDownloadItem {
     var isImportedVideo: Bool { key.scope == OfflineDownloads.importedScope }
     var canDeleteOffline: Bool { ![.queued, .downloading, .waiting].contains(state) }
-    var isFinishedOffline: Bool { duration > 0 && position >= duration - 0.25 }
-    var canResumeOffline: Bool { position > 0 && duration > 0 && !isFinishedOffline }
 }
 
 private func episodeLabel(_ number: Int, _ title: String) -> String {

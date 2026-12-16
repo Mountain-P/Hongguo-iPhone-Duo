@@ -107,6 +107,36 @@ private actor BusyReadAheadProbe {
         #expect(next == nil)
     }
 
+    @Test func fullItemCachingExtendsTheDiskWindowToTheEndOfTheFile() throws {
+        let length = 200 * chunk            // 100 MiB, beyond the 64 MiB disk window cap
+        // Without whole-item caching the disk window stays within its budget cap.
+        var bounded = NativeMediaAssetLoader.ReadAheadWindow()
+        bounded.extend(after: 0, totalLength: length, duration: 600)
+        var boundedChunks = 0
+        var confirmed: Range<Int>?
+        while let next = bounded.nextRange(after: confirmed, totalLength: length) { confirmed = next; boundedChunks += 1 }
+        #expect(boundedChunks < 200 && confirmed!.upperBound < length)
+        // With whole-item caching the window covers every chunk through EOF.
+        var whole = NativeMediaAssetLoader.ReadAheadWindow()
+        whole.extend(after: 0, totalLength: length, cacheToEnd: true, duration: 600)
+        var wholeChunks = 0
+        confirmed = nil
+        while let next = whole.nextRange(after: confirmed, totalLength: length) { confirmed = next; wholeChunks += 1 }
+        #expect(wholeChunks == 200 && confirmed?.upperBound == length)
+    }
+
+    @Test func memoryOnlyReadAheadIgnoresWholeItemCaching() throws {
+        let length = 200 * chunk
+        var window = NativeMediaAssetLoader.ReadAheadWindow()
+        // cacheToEnd must not apply in memory-only mode: it stays within the small
+        // in-memory budget so an unmetered-off / low-power session never bulk-downloads.
+        window.extend(after: 0, totalLength: length, memoryOnly: true, cacheToEnd: true, playbackRate: 1)
+        var chunks = 0
+        var confirmed: Range<Int>?
+        while let next = window.nextRange(after: confirmed, totalLength: length) { confirmed = next; chunks += 1 }
+        #expect(chunks == 4)                // 2 MiB memory budget at 1x
+    }
+
     @Test func temporaryFailureKeepsTheAttemptedChunkEligibleAtTheNextDemand() throws {
         var window = NativeMediaAssetLoader.ReadAheadWindow()
         let length = 10 * chunk

@@ -3,6 +3,12 @@ import HongguoCore
 import SwiftUI
 import UIKit
 
+extension CatalogService {
+    var usesHongguoWebsiteCatalog: Bool {
+        self is NativeCatalogService || self is DirectWebService
+    }
+}
+
 @MainActor
 struct PlayerScreen: View {
     @Environment(\.dismiss) private var dismiss
@@ -15,10 +21,22 @@ struct PlayerScreen: View {
     private let onClose: (() -> Void)?
     private let onSeriesSwipe: ((Int) -> Void)?
     private let isPreview: Bool
+    private let websiteSeriesURL: URL?
     private let playbackSession: PlaybackRouteSession?
     private let onOpenSeries: (() -> Void)?
     private let onTransitionFrameConsumed: ((UUID) -> Void)?
+    private let related: [Series]
     @State private var showingEpisodes = false
+    @State private var showingMore = false
+    @State private var showingComments = false
+    @StateObject private var pip = PictureInPictureController()
+    @StateObject private var danmaku = DanmakuController()
+    @StateObject private var comments = CommentsController()
+    @AppStorage("danmaku.enabled.v1") private var danmakuEnabled = false
+    @AppStorage("danmaku.fontScale.v1") private var danmakuFontScale = 1.0
+    @AppStorage("danmaku.opacity.v1") private var danmakuOpacity = 0.9
+    @AppStorage("danmaku.density.v1") private var danmakuDensity = 1.0
+    @AppStorage("danmaku.speed.v1") private var danmakuSpeed = 1.0
     @State private var controlsVisible = true
     // A new preference version applies the fill-first default once to existing
     // installs. Subsequent manual fit/fill choices remain persistent.
@@ -49,13 +67,18 @@ struct PlayerScreen: View {
          isPreview: Bool = false, onOpenSeries: (() -> Void)? = nil,
          transitionFrame: PlaybackTransitionFrame? = nil, onTransitionFrameConsumed: ((UUID) -> Void)? = nil,
          handoff: PreviewPlaybackHandoff? = nil, handoffContext: PlaybackHandoffEligibility.Context? = nil,
-         sceneActive: Bool = true, retainedModel: PlayerModel? = nil, session: PlaybackRouteSession? = nil) {
+         sceneActive: Bool = true, retainedModel: PlayerModel? = nil, session: PlaybackRouteSession? = nil,
+         related: [Series] = []) {
         self.onClose = onClose
         self.onSeriesSwipe = onSeriesSwipe
         self.isPreview = isPreview
+        self.websiteSeriesURL = service.usesHongguoWebsiteCatalog ? WebsiteEpisode.seriesURL(seriesID: series.id) : nil
         self.playbackSession = session
         self.onOpenSeries = onOpenSeries
         self.onTransitionFrameConsumed = onTransitionFrameConsumed
+        // Related works are only shown off the preview feed, where the user is watching
+        // the full series and the detail metadata has been loaded.
+        self.related = isPreview ? [] : related
         _transitionFrame = State(initialValue: transitionFrame?.matches(seriesID: series.id,
             episodeID: retainedModel?.currentEpisode?.id ?? initialEpisodeID,
             seconds: retainedModel?.elapsed ?? resumeSeconds) == true ? transitionFrame : nil)
@@ -93,6 +116,10 @@ struct PlayerScreen: View {
                                 surfaceReadyItem = ready ? model.playbackItemIdentity : nil
                                 if ready { model.recordFirstFrame() }
                                 finishTransitionIfReady()
+                            },
+                            onLayerAvailable: { layer in
+                                guard !isPreview else { return }
+                                pip.attach(to: layer)
                             })
                             .frame(width: region.width, height: region.height)
                             .clipped()
@@ -104,6 +131,7 @@ struct PlayerScreen: View {
                                 .position(x: region.midX, y: region.midY)
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
+                        danmakuLayer(region: region)
                         videoTouchSurface(width: geometry.size.width)
                             .frame(width: geometry.size.width, height: geometry.size.height)
                         if let seekNotice {
@@ -244,6 +272,18 @@ struct PlayerScreen: View {
             }
         }
         .sheet(isPresented: $showingEpisodes) { episodePicker }
+        .sheet(isPresented: $showingMore) {
+            PlayerMoreSheet(model: model, fillsScreen: $fillsScreen, websiteSeriesURL: websiteSeriesURL,
+                            danmakuEnabled: $danmakuEnabled, danmakuFontScale: $danmakuFontScale,
+                            danmakuOpacity: $danmakuOpacity, danmakuDensity: $danmakuDensity,
+                            danmakuSpeed: $danmakuSpeed, onDanmakuEnabledChange: { reloadDanmaku() })
+        }
+        .sheet(isPresented: $showingComments) {
+            CommentsSheet(controller: comments, related: related)
+        }
+        .onChange(of: model.currentEpisode?.id) { _, _ in
+            if showingComments { reloadComments() }
+        }
     }
 
     @ToolbarContentBuilder
@@ -266,25 +306,63 @@ struct PlayerScreen: View {
             }
         }
         ToolbarItemGroup(placement: .bottomBar) {
+            if !isPreview {
+                Button(action: presentEpisodePicker) { Label("選集", systemImage: "square.grid.2x2") }
+                    .accessibilityIdentifier("player.episodes")
+            }
             Button { model.skip(-10, feedback: true); showControls() } label: { Label("後退十秒", systemImage: "gobackward.10") }
                 .disabled(model.isLoading || model.duration <= 0)
             Button { model.skip(10, feedback: true); showControls() } label: { Label("前進十秒", systemImage: "goforward.10") }
                 .disabled(model.isLoading || model.duration <= 0)
             speedMenu
-            if model.supportsPlaybackQuality {
-                PlaybackQualityMenu(model: model)
-                    .accessibilityIdentifier("player.quality")
-                    .simultaneousGesture(TapGesture().onEnded { showControls() })
+            if isPreview {
+                if model.supportsPlaybackQuality {
+                    PlaybackQualityMenu(model: model)
+                        .accessibilityIdentifier("player.quality")
+                        .simultaneousGesture(TapGesture().onEnded { showControls() })
+                }
+                Button {
+                    fillsScreen.toggle()
+                    showControls()
+                } label: {
+                    Label(fillsScreen ? "顯示完整畫面" : "填滿螢幕",
+                          systemImage: fillsScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                }
+                .accessibilityValue(fillsScreen ? "等比填滿" : "完整比例")
+            } else {
+                Button {
+                    danmakuEnabled.toggle()
+                    if danmakuEnabled { reloadDanmaku() }
+                    showControls()
+                } label: {
+                    Label(danmakuEnabled ? "關閉彈幕" : "開啟彈幕",
+                          systemImage: danmakuEnabled ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
+                }
+                .accessibilityValue(danmakuEnabled ? "開" : "關")
+                .accessibilityIdentifier("player.danmaku")
+                Button {
+                    reloadComments()
+                    showingComments = true
+                    showControls()
+                } label: { Label("評論", systemImage: "bubble.left.and.text.bubble.right") }
+                    .accessibilityIdentifier("player.comments")
+                if pip.isSupported {
+                    Button {
+                        pip.toggle()
+                        showControls()
+                    } label: {
+                        Label(pip.isActive ? "結束子母畫面" : "子母畫面",
+                              systemImage: pip.isActive ? "pip.exit" : "pip.enter")
+                    }
+                    .disabled(!pip.isPossible)
+                    .accessibilityIdentifier("player.pip")
+                }
+                Button {
+                    showingMore = true
+                    showControls()
+                } label: { Label("更多", systemImage: "ellipsis") }
+                    .accessibilityIdentifier("player.more")
             }
-            Button {
-                fillsScreen.toggle()
-                showControls()
-            } label: {
-                Label(fillsScreen ? "顯示完整畫面" : "填滿螢幕",
-                      systemImage: fillsScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-            }
-            .accessibilityValue(fillsScreen ? "等比填滿" : "完整比例")
-            if !isPreview { moreMenu }
         }
     }
 
@@ -306,20 +384,32 @@ struct PlayerScreen: View {
             .simultaneousGesture(TapGesture().onEnded { showControls() })
     }
 
-    private var moreMenu: some View {
-        Menu {
-            Button(action: presentEpisodePicker) { Label("選集", systemImage: "square.grid.2x2") }
-            Button {
-                model.playNext()
-                showControls()
-            } label: { Label("下一集", systemImage: "forward.end.fill") }
-                .disabled(model.nextEpisode == nil)
-            Toggle("自動播放下一集", isOn: Binding(get: { model.autoNext }, set: {
-                model.setAutoNext($0)
-                showControls()
-            }))
-        } label: { Label("更多", systemImage: "ellipsis") }
-            .simultaneousGesture(TapGesture().onEnded { showControls() })
+    @ViewBuilder
+    private func danmakuLayer(region: CGRect) -> some View {
+        ZStack {
+            Color.clear
+                .onChange(of: model.currentEpisode?.id) { _, _ in reloadDanmaku() }
+                .task(id: danmakuEnabled) { if danmakuEnabled { reloadDanmaku() } }
+            if danmakuEnabled && !isPreview && !danmaku.comments.isEmpty {
+                DanmakuOverlay(comments: danmaku.comments, player: model.player,
+                               fontScale: danmakuFontScale, opacity: danmakuOpacity,
+                               density: danmakuDensity, speed: danmakuSpeed)
+            }
+        }
+        .frame(width: region.width, height: region.height)
+        .position(x: region.midX, y: region.midY)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func reloadDanmaku() {
+        guard danmakuEnabled, !isPreview, let episode = model.currentEpisode else { return }
+        danmaku.ensureLoaded(seriesID: model.series.id, vid: episode.id, durationMs: Int(max(0, model.duration) * 1000))
+    }
+
+    private func reloadComments() {
+        guard !isPreview, let episode = model.currentEpisode else { return }
+        comments.ensureLoaded(seriesID: model.series.id, vid: episode.id)
     }
 
     private func viewingRegion(_ geometry: GeometryProxy) -> CGRect {
@@ -687,7 +777,14 @@ struct PlayerScreen: View {
                 .buttonStyle(.borderedProminent)
                 .tint(Theme.accent)
                 if !isPreview {
-                    Button("選擇其他集數", action: presentEpisodePicker).buttonStyle(.bordered)
+                    if let websiteSeriesURL {
+                        Link(destination: websiteSeriesURL) { Label("在紅果官網開啟劇頁", systemImage: "arrow.up.right.square") }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("player.openWebsite")
+                    }
+                    if model.episodes.count > 1 {
+                        Button("選擇其他集數", action: presentEpisodePicker).buttonStyle(.bordered)
+                    }
                 }
             }
             .padding(24)
@@ -872,6 +969,7 @@ struct NativePlayerSurface: UIViewRepresentable {
     let player: AVPlayer
     let fillsScreen: Bool
     var onReadyForDisplayChange: ((Bool) -> Void)? = nil
+    var onLayerAvailable: ((AVPlayerLayer) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -884,6 +982,11 @@ struct NativePlayerSurface: UIViewRepresentable {
         view.playerLayer.player = player
         view.playerLayer.videoGravity = fillsScreen ? .resizeAspectFill : .resizeAspect
         context.coordinator.observe(view.playerLayer, player: player, callback: onReadyForDisplayChange)
+        // Hand the backing layer up (outside this update pass) so Picture-in-Picture can bind to it.
+        if let onLayerAvailable {
+            let layer = view.playerLayer
+            Task { @MainActor in onLayerAvailable(layer) }
+        }
         return view
     }
 

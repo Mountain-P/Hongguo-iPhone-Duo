@@ -46,6 +46,42 @@ final class NativeJSRuntime: @unchecked Sendable {
         return try NativeNewReleaseParser.parse(raw)
     }
 
+    func seriesEpisodes(seriesID: String) async throws -> AppSeriesEpisodes {
+        let arguments = try JSONSerialization.data(withJSONObject: [seriesID])
+        let raw: String
+        do {
+            raw = try await run(script: "__startSeriesEpisodes(..." + String(decoding: arguments, as: UTF8.self) + ")", watchdogSeconds: 14)
+        } catch let error as NativeSourceError {
+            throw NativeSourceError(code: error.code == "ETIMEDOUT" ? "ETIMEDOUT" : "ERR_NETWORK")
+        }
+        try Task.checkCancellation()
+        return try AppSeriesEpisodes.parse(raw, seriesID: seriesID)
+    }
+
+    func episodeDanmaku(seriesID: String, vid: String, durationMs: Int) async throws -> EpisodeDanmaku {
+        let arguments = try JSONSerialization.data(withJSONObject: [seriesID, vid, durationMs])
+        let raw: String
+        do {
+            raw = try await run(script: "__startDanmaku(..." + String(decoding: arguments, as: UTF8.self) + ")", watchdogSeconds: 14)
+        } catch let error as NativeSourceError {
+            throw NativeSourceError(code: error.code == "ETIMEDOUT" ? "ETIMEDOUT" : "ERR_NETWORK")
+        }
+        try Task.checkCancellation()
+        return try EpisodeDanmaku.parse(raw, seriesID: seriesID, vid: vid)
+    }
+
+    func episodeComments(seriesID: String, vid: String, cursor: String) async throws -> EpisodeCommentPage {
+        let arguments = try JSONSerialization.data(withJSONObject: [seriesID, vid, cursor])
+        let raw: String
+        do {
+            raw = try await run(script: "__startComments(..." + String(decoding: arguments, as: UTF8.self) + ")", watchdogSeconds: 14)
+        } catch let error as NativeSourceError {
+            throw NativeSourceError(code: error.code == "ETIMEDOUT" ? "ETIMEDOUT" : "ERR_NETWORK")
+        }
+        try Task.checkCancellation()
+        return try EpisodeCommentPage.parse(raw, seriesID: seriesID, vid: vid)
+    }
+
     func resolve(episodeID: String, contentType: String, quality preference: NativePlaybackQuality = .automatic,
                  offlineDirect: Bool = false) async throws -> NativeMediaSource {
         let arguments = try JSONSerialization.data(withJSONObject: [episodeID, contentType, preference.sourcePreference.rawValue, offlineDirect])
@@ -160,7 +196,7 @@ final class NativeJSRuntime: @unchecked Sendable {
         var sources: [String: String] = [:]
         for (name, path) in modules { sources[name] = try resource(path) }
         if testing { sources["app-source"]! += "\nmodule.exports.audit = { hashF13, sm3, helios, xGorgon, branchOf, playbackRequest, primaryPlaybackRequest, consumeAppPlayResponse, parseAppPlayModel, playbackDevice };" }
-        if testing { sources["playback-v5"]! += "\nmodule.exports.audit = { hashF13, CarrierV5 };" }
+        if testing { sources["playback-v5"]! += "\nmodule.exports.audit = { hashF13, medusaV5, heliosV5, hgSignedPlaybackV5 };" }
         context.setObject(sources, forKeyedSubscript: "__moduleSources" as NSString)
         context.evaluateScript(try resource("runtime"))
         guard context.exception == nil else { throw NativeSourceError(code: "RUNTIME_BOOTSTRAP") }

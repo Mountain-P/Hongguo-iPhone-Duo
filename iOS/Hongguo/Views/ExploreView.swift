@@ -43,7 +43,7 @@ struct ExploreView: View {
     @State private var draftGenre: String?
     @State private var showingGenres = false
 
-    private var usesBridge: Bool { model.catalogSource == .bridge }
+    private var usesBridge: Bool { false }
     private var query: TheaterQuery {
         TheaterQuery(mode: usesBridge ? .recommended : mode, category: category, board: board,
                      releaseKind: releaseKind, genre: mode == .categories ? genre : nil, usesBridge: usesBridge)
@@ -97,10 +97,6 @@ struct ExploreView: View {
         }
         .refreshable { await load(reset: true, fresh: true) }
         .onDisappear { catalogue.cancel() }
-        .onChange(of: model.catalogSource) { _, value in
-            showingGenres = false
-            if value == .bridge { mode = .recommended }
-        }
         .sheet(isPresented: $showingGenres) { genreSheet }
     }
 
@@ -144,9 +140,7 @@ struct ExploreView: View {
 
     @ViewBuilder
     private var selectionControls: some View {
-        if usesBridge {
-            Text(model.catalogSource.title).font(.caption).foregroundStyle(Theme.muted)
-        } else if mode == .ranking {
+        if mode == .ranking {
             Picker("排行榜", selection: $board) {
                 ForEach(DiscoveryRanking.allCases, id: \.rawValue) { value in
                     Text(boardTitle(value)).tag(value)

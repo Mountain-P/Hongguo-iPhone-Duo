@@ -15,7 +15,7 @@ const localId = () => String(1000000000000000n + BigInt('0x' + crypto.randomByte
 const PROCESS_NONCE = crypto.randomBytes(18).toString('base64url');
 const PROCESS_STARTED = Date.now();
 const VIDEO_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/v1/';
-const PLAYER_API = 'https://api5-normal-sinfonlineb.fqnovel.com/novel/player/multi_video_model/player/v1';
+const PLAYER_API = 'https://reading.snssdk.com/novel/player/multi_video_model/preload/v1';
 const SEARCH_API = 'https://api5-normal-sinfonlinea.fqnovel.com/reading/bookapi/search/tab/v';
 const VIDEO_UA = 'com.phoenix.read/71332 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)';
 const PLAYBACK_UA = VIDEO_UA.replace('71332', '74332');
@@ -162,28 +162,319 @@ function playbackRequest(payload, identity, host = new URL(VIDEO_API).hostname) 
     } };
 }
 
-// Playback-only v5 protocol from jackotom/hongguo-drama 100d7c7bfa40328d2304b29eb852ca304f53e59b.
-// Sign the exact gzip bytes sent on the wire. Account/search profiles stay separate.
-function primaryPlaybackRequest(vid, identity, contentType = '1004', alternate = false) {
-    const { signPlaybackV5 } = require('./playback-v5');
+// Current playback request profile: ByteDance mssec v04.10.03, verified working anonymously
+// against the live video-model endpoint. Signs x-khronos/x-helios/x-medusa/x-ss-stub only
+// (no argus/ladon/gorgon), selects a branch-12 query, and keeps one consistent device
+// picture across the query and the Medusa `who`. Adapted from OOIUa/hongguo-ios.
+const PLAYBACK_V5_PROFILE = {
+    device_platform: 'android', os: 'android', ssmix: 'a', channel: 'vivo_8662_64', aid: '8662',
+    app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32', manifest_version_code: '74332',
+    update_version_code: '74332', resolution: '1920*1080', dpi: '280', device_type: 'PGT-AN10',
+    device_brand: 'HONOR', language: 'zh', os_api: '31', os_version: '12', ac: 'wifi', host_abi: 'arm64-v8a',
+    dragon_device_type: 'phone', pv_player: '74332', compliance_status: '0', need_personal_recommend: '1',
+    player_so_load: '1', is_android_pad_screen: '0', rom_version: 'V417IR+release-keys',
+};
+const PLAYBACK_V5_UA = 'com.phoenix.read/74332 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)';
+function primaryPlaybackRequest(vid, identity, contentType = '1', alternate = false) {
+    const { hgSignedPlaybackV5 } = require('./playback-v5');
+    const device = { ...PLAYBACK_V5_PROFILE, device_id: identity.device_id, iid: identity.iid, cdid: identity.cdid };
+    const pairs = Object.keys(device).sort().map(key => [key, device[key]]);
     const payload = JSON.stringify({
-        biz_param: { detail_page_version: 0, device_level: 3, disable_digg_stat: false,
-            disable_video_relate_book: false, need_all_video_definition: true, need_mp4_align: false,
-            use_os_player: false, use_server_dns: false, video_platform: 1024 },
         mixed_video_id_map: { [contentType]: [vid] }, dr_scene: 'player',
+        biz_param: { detail_page_version: 0, device_level: 1, disable_digg_stat: false,
+            disable_video_relate_book: false, need_all_video_definition: true, need_mp4_align: false,
+            use_os_player: false, use_server_dns: false, video_platform: 1024, caller_scene: 'player' },
     });
     const body = gzipSync(Buffer.from(payload));
-    const signed = signPlaybackV5({
-        base: alternate ? PLAYER_API.replace('sinfonlineb.', 'sinfonlinea.') : PLAYER_API,
-        values: { aid: '8662', app_name: 'novelread', version_code: '74332', version_name: '7.4.3.32',
-            channel: 'vivo_8662_64', device_platform: 'android', device_type: 'PGT-AN10', os_version: '12',
-            update_version_code: '74332', iid: identity.iid, cdid: identity.cdid, device_id: identity.device_id },
-        body, now: Date.now(),
-    });
-    return { ...signed, body, method: 'POST', headers: { ...signed.headers,
-        'User-Agent': 'com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)',
-        Accept: 'application/json', 'Content-Type': 'application/json; charset=utf-8', 'Content-Encoding': 'gzip' } };
+    const host = alternate ? 'api5-normal-sinfonlineb.fqnovel.com' : 'api5-normal-sinfonlinea.fqnovel.com';
+    const base = `https://${host}/novel/player/multi_video_model/player/v1`;
+    const signed = JSON.parse(hgSignedPlaybackV5(base, JSON.stringify(pairs), body.toString('base64'),
+        JSON.stringify(device), Date.now()));
+    return { url: signed.url, body, method: 'POST', headers: { ...signed.headers,
+        'User-Agent': PLAYBACK_V5_UA, Accept: 'application/json; charset=utf-8',
+        'Content-Type': 'application/json; charset=UTF-8', 'Content-Encoding': 'gzip',
+        'x-ss-dp': '8662', 'sdk-version': '2', 'passport-sdk-version': '5051452',
+        'x-tt-store-region': 'cn', 'x-tt-store-region-src': 'did' } };
 }
+
+// Full-series episode list via the App player API. The public website only exposes a
+// few playable links; this returns every episode's authoritative vid for the selector.
+// multi_video_detail/v1/ answers for a registered anonymous device, like playback.
+function seriesDetailRequest(seriesId, identity, host = 'api5-normal-sinfonlineb.fqnovel.com') {
+    const { signPlayer } = require('./playback-signature');
+    const body = gzipSync(Buffer.from(JSON.stringify({ series_id: String(seriesId) })));
+    const requestTicket = Date.now(), khronos = Math.floor(requestTicket / 1000);
+    const device = { ...DEVICE, version_code: '74332', version_name: '7.4.3.32',
+        manifest_version_code: '74332', update_version_code: '74332', pv_player: '74332',
+        device_id: identity.device_id, iid: identity.iid, cdid: identity.cdid };
+    const query = pythonUrlEncode({ ...device, ts: String(khronos), _rticket: String(requestTicket) });
+    const url = `https://${host}/novel/player/multi_video_detail/v1/?${query}`;
+    const signed = signPlayer({ query, body, ts: khronos });
+    return { url, body, headers: {
+        'User-Agent': VIDEO_UA.replace(DEVICE.version_code, device.version_code),
+        Accept: 'application/json; charset=utf-8,application/x-protobuf',
+        'Content-Type': 'application/json; charset=UTF-8', 'Content-Encoding': 'gzip',
+        'x-ss-stub': signed['x-ss-stub'], 'passport-sdk-version': '5051452',
+        'x-ss-req-ticket': signed['x-ss-req-ticket'], 'sdk-version': '2', 'x-xs-from-web': '0',
+        'x-ss-dp': String(device.aid), 'x-khronos': signed['x-khronos'],
+        'x-ladon': signed['x-ladon'], 'x-argus': signed['x-argus'], 'x-tt-dt': '',
+        'x-tt-store-region': 'cn', 'x-tt-store-region-src': 'did',
+    } };
+}
+
+async function fetchAppSeriesEpisodes(seriesId, options = {}) {
+    seriesId = String(seriesId || '');
+    if (!/^\d{1,30}$/.test(seriesId)) throw Object.assign(new Error('剧集编号无效'), { code: 'APP_INPUT' });
+    const deadline = Date.now() + 12000;
+    const timeout = AbortSignal.timeout(12000);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const identity = await playbackDevice({ scope: 'tab', signal, deadline });
+    const request = seriesDetailRequest(seriesId, identity);
+    const response = await requestJson(request.url, { method: 'POST', headers: request.headers, data: request.body,
+        preserveLargeIntegerFields: ['series_id', 'vid', 'related_novel_book_id'], forbidRedirects: true },
+        Math.min(deadline, Date.now() + 8000), signal);
+    if (Number(response.code ?? response.Code ?? 0) !== 0) throw Object.assign(new Error('App 接口暂未提供该剧选集'), { code: 'BUSINESS_REJECTED' });
+    const data = response.data?.[seriesId]?.video_data || response.data?.video_data;
+    const list = data && Array.isArray(data.video_list) ? data.video_list : null;
+    if (!list || !list.length || list.length > 5000) throw Object.assign(new Error('App 接口未返回选集列表'), { code: 'INVALID_RESPONSE' });
+    const seriesContentType = /^\d{1,16}$/.test(String(data.content_type ?? '')) ? String(data.content_type) : '';
+    const episodes = [];
+    const seen = new Set();
+    for (const row of list) {
+        if (!row || typeof row !== 'object') continue;
+        const vid = String(row.vid ?? '');
+        const index = Number(row.vid_index);
+        if (!/^\d{1,30}$/.test(vid) || !/[1-9]/.test(vid) || !Number.isSafeInteger(index) || index < 1 || index > 5000 || seen.has(vid)) continue;
+        seen.add(vid);
+        const rowContentType = /^\d{1,16}$/.test(String(row.content_type ?? '')) ? String(row.content_type) : seriesContentType;
+        episodes.push({ vid, index, available: row.disable_play !== true, contentType: rowContentType });
+    }
+    if (!episodes.length) throw Object.assign(new Error('选集列表为空'), { code: 'INVALID_RESPONSE' });
+    episodes.sort((a, b) => a.index - b.index);
+    const count = Number(data.episode_cnt);
+    return { seriesId, contentType: seriesContentType,
+        episodeCount: Number.isSafeInteger(count) && count > 0 && count <= 5000 ? count : episodes.length,
+        episodes };
+}
+
+// --- Danmaku (official time-anchored bullet comments) ---
+// Endpoint/payload from hongguo-android 0.7.32 danmaku/DanmakuRepository.kt via OOIUa/hongguo-ios.
+// comment/list with comment_source 601 + comment_type 20; signed with the full App-form headers
+// (the danmaku endpoint only accepts App form; the v5 player form returns 110001). One 30s window
+// per request, bounded, so a whole short-drama episode resolves in one runtime call.
+const DANMAKU_HOSTS = ['https://api5-normal-sinfonlinea.fqnovel.com',
+    'https://api5-normal-sinfonlineb.fqnovel.com', 'https://api5-normal-hl.fqnovel.com'];
+const DANMAKU_WINDOW_MS = 30000;
+function danmakuSleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+function danmakuCdid() { const h = crypto.randomBytes(16).toString('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; }
+// Comments are an anonymous surface: use a fresh random install identity per episode, not the
+// playback identity, because the platform bans identities it sees abused on this endpoint.
+function danmakuDevice() { return { ...DEVICE, iid: localId(), device_id: localId(), cdid: danmakuCdid() }; }
+
+function signedDanmakuRequest(host, vid, seriesId, durationMs, startMs, cursor, device) {
+    const body = Buffer.from(JSON.stringify({
+        comment_source: 601, server_channel: 1000, group_id: String(vid), group_type: 30,
+        comment_type: 20, sort: 1,
+        business_param: { book_id: String(seriesId), start_offset_time: Math.max(0, startMs),
+            playlet_item_duration: Math.max(0, durationMs), need_danmaku_guide_type: [1, 3, 4, 2] },
+        count: 90, cursor: cursor || '', aid: 8662, compliance_status: 0,
+    }));
+    const khronos = Math.floor(Date.now() / 1000), ticketBase = Date.now();
+    const path = `/novel/commentapi/comment/list/${String(vid)}/v1/`;
+    let query, url, requestTicket;
+    for (let n = 0; n < 128; n += 1) {
+        requestTicket = ticketBase + n;
+        query = pythonUrlEncode({ ...device, ts: String(khronos), _rticket: String(requestTicket) });
+        url = `${host}${path}?${query}`;
+        if (branchOf(url, body, khronos) === 0) break;
+        if (n === 127) throw new Error('无法生成弹幕请求签名');
+    }
+    const headers = {
+        'User-Agent': VIDEO_UA, Accept: 'application/json; charset=utf-8,application/x-protobuf',
+        'Content-Type': 'application/json; charset=UTF-8', 'x-ss-req-ticket': String(requestTicket),
+        'x-tt-request-tag': 't=0;n=0', 'sdk-version': '2', 'passport-sdk-version': '50561',
+        'x-xs-from-web': '0', 'x-tt-dt': '', 'x-vc-bdturing-sdk-version': '3.7.2.cn',
+        'comment-source': '601', 'server-channel': '1000', 'x-khronos': String(khronos),
+        'x-ladon': be32(khronos).toString('base64'), 'x-argus': le32(khronos).toString('base64'),
+        'x-gorgon': xGorgon(query, body, khronos, Math.floor(Math.random() * 65536)),
+        'x-helios': helios(khronos), 'x-medusa': buildMedusa(url, body, khronos, device),
+        'x-ss-stub': md5(body),
+    };
+    return { url, headers, body };
+}
+
+function decodeDanmaku(row, seen) {
+    const comment = (row && row.comment) || {};
+    const common = comment.common || {};
+    const text = String((common.content && common.content.text) || '').trim();
+    const rawOffset = comment.expand && comment.expand.offset_time;
+    if (typeof rawOffset === 'boolean') return null;
+    const offset = Number(rawOffset);
+    if (!text || !Number.isFinite(offset) || offset < 0) return null;
+    const id = String(comment.comment_id || '');
+    const key = id ? 'id:' + id : 'x:' + offset + ':' + text;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const stat = comment.stat || {};
+    const rawDigg = stat.digg_count;
+    const digg = rawDigg && typeof rawDigg === 'object' ? Number(rawDigg.value) || 0 : Number(rawDigg) || 0;
+    return { t: Math.round(offset), text: text.slice(0, 120), digg: Math.max(0, digg) };
+}
+
+async function fetchEpisodeDanmaku(seriesId, vid, durationMs, options = {}) {
+    seriesId = String(seriesId || '');
+    vid = String(vid || '');
+    if (!/^\d{1,30}$/.test(seriesId) || !/^\d{1,30}$/.test(vid)) {
+        throw Object.assign(new Error('弹幕编号无效'), { code: 'APP_INPUT' });
+    }
+    const duration = Math.max(0, Math.min(36000000, Number(durationMs) || 0));
+    const deadline = Date.now() + 12000;
+    const timeout = AbortSignal.timeout(12000);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const device = danmakuDevice();
+    const seen = new Set();
+    const items = [];
+    let startMs = 0, hostIndex = 0, windows = 0, failures = 0, emptyStreak = 0;
+    const maxWindows = 24;
+    while (windows < maxWindows) {
+        if (signal.aborted || Date.now() > deadline - 500) break;
+        const host = DANMAKU_HOSTS[hostIndex % DANMAKU_HOSTS.length];
+        let response;
+        try {
+            const req = signedDanmakuRequest(host, vid, seriesId, duration, startMs, '', device);
+            response = await requestJson(req.url, { method: 'POST', headers: req.headers, data: req.body, forbidRedirects: true },
+                Math.min(deadline, Date.now() + 6000), signal);
+        } catch (error) {
+            if (signal.aborted) break;
+            failures += 1;
+            hostIndex += 1;
+            if (failures >= DANMAKU_HOSTS.length) break;
+            continue;
+        }
+        if (Number(response.code ?? 0) !== 0) break;
+        const data = (response.data && typeof response.data === 'object') ? response.data : {};
+        const rows = Array.isArray(data.data_list) ? data.data_list : [];
+        for (const row of rows) { const parsed = decodeDanmaku(row, seen); if (parsed) items.push(parsed); }
+        const extra = data.extra && typeof data.extra === 'object' ? data.extra : {};
+        const serverNext = Number(extra.next_query_danmaku_list_time);
+        const hasServerNext = Number.isFinite(serverNext) && serverNext > startMs;
+        windows += 1;
+        if (rows.length === 0 && !hasServerNext) { emptyStreak += 1; if (emptyStreak >= 2) break; } else emptyStreak = 0;
+        let nextStart = hasServerNext ? serverNext : startMs + DANMAKU_WINDOW_MS;
+        if (duration > 0 && nextStart >= duration) break;
+        if (nextStart >= 36000000) break;
+        startMs = nextStart;
+        await danmakuSleep(160);
+    }
+    items.sort((a, b) => a.t - b.t || (a.text < b.text ? -1 : 1));
+    return { seriesId, vid, count: items.length, items: items.slice(0, 4000) };
+}
+
+// --- Episode comments (official per-episode user comments / 评论) -----------
+// Same comment/list endpoint and App-form signing as danmaku, but the regular-comment
+// surface: comment_source 4 + server_channel 18 + comment_type 4, group_id = vid,
+// business_param.book_id = series. Params verified 2026-12-13 against the live server and
+// cross-checked with OOIUa/hongguo-android comments/EpisodeCommentProtocol. Anonymous
+// fresh device per fetch, like danmaku.
+function signedCommentRequest(host, vid, seriesId, cursor, device) {
+    const body = Buffer.from(JSON.stringify({
+        aid: 8662, comment_source: 4, server_channel: 18,
+        group_id: String(vid), group_type: 30, comment_type: 4,
+        sort: 1, count: 20, need_count: true, cursor: cursor || '', compliance_status: 0,
+        business_param: { book_id: String(seriesId), req_type: 0, need_count: true },
+    }));
+    const khronos = Math.floor(Date.now() / 1000), ticketBase = Date.now();
+    const path = `/novel/commentapi/comment/list/${String(vid)}/v1/`;
+    let query, url, requestTicket;
+    for (let n = 0; n < 128; n += 1) {
+        requestTicket = ticketBase + n;
+        query = pythonUrlEncode({ ...device, ts: String(khronos), _rticket: String(requestTicket) });
+        url = `${host}${path}?${query}`;
+        if (branchOf(url, body, khronos) === 0) break;
+        if (n === 127) throw new Error('无法生成评论请求签名');
+    }
+    const headers = {
+        'User-Agent': VIDEO_UA, Accept: 'application/json',
+        'Content-Type': 'application/json; charset=UTF-8', 'x-ss-req-ticket': String(requestTicket),
+        'Comment-Source': '4', 'Server-Channel': '18', 'sdk-version': '2', 'x-xs-from-web': '0',
+        'x-khronos': String(khronos), 'x-ladon': be32(khronos).toString('base64'),
+        'x-argus': le32(khronos).toString('base64'),
+        'x-gorgon': xGorgon(query, body, khronos, Math.floor(Math.random() * 65536)),
+        'x-helios': helios(khronos), 'x-medusa': buildMedusa(url, body, khronos, device),
+        'x-ss-stub': md5(body),
+    };
+    return { url, headers, body };
+}
+
+function decodeComment(row, seen) {
+    const comment = (row && row.comment) || {};
+    const common = comment.common || {};
+    if (Number(common.status ?? 1) !== 1) return null;
+    const text = String((common.content && common.content.text) || '').trim();
+    if (!text) return null;
+    const id = String(comment.comment_id || '');
+    const key = id ? 'id:' + id : 'x:' + text.slice(0, 40);
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const bi = (common.user_info && common.user_info.base_info) || {};
+    const author = String(bi.user_name || '').trim();
+    const avatar = cleanUrl(String(bi.expand_user_avatar || bi.user_avatar || ''));
+    const stat = comment.stat || {};
+    const rawDigg = stat.digg_count;
+    const digg = rawDigg && typeof rawDigg === 'object' ? Number(rawDigg.value) || 0 : Number(rawDigg) || 0;
+    const ts = Number(common.create_timestamp) || 0;
+    return { id: id || key, text: text.slice(0, 600), author: author.slice(0, 60),
+        avatar: /^https:\/\//.test(avatar) ? avatar.slice(0, 500) : '',
+        t: ts > 10000000000 ? Math.round(ts / 1000) : Math.max(0, ts),
+        digg: Math.max(0, digg) };
+}
+
+async function fetchEpisodeComments(seriesId, vid, cursor, options = {}) {
+    seriesId = String(seriesId || '');
+    vid = String(vid || '');
+    if (!/^\d{1,30}$/.test(seriesId) || !/^\d{1,30}$/.test(vid)) {
+        throw Object.assign(new Error('评论编号无效'), { code: 'APP_INPUT' });
+    }
+    const startCursor = typeof cursor === 'string' && cursor.length <= 2048 ? cursor : '';
+    const deadline = Date.now() + 12000;
+    const timeout = AbortSignal.timeout(12000);
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+    const device = danmakuDevice();
+    const seen = new Set();
+    const items = [];
+    let nextCursor = startCursor, hostIndex = 0, pages = 0, failures = 0, hasMore = true, total = 0;
+    // One runtime call returns up to 3 pages (~60 comments); the caller pages further by cursor.
+    const maxPages = 3;
+    while (pages < maxPages && hasMore) {
+        if (signal.aborted || Date.now() > deadline - 500) break;
+        const host = DANMAKU_HOSTS[hostIndex % DANMAKU_HOSTS.length];
+        let response;
+        try {
+            const req = signedCommentRequest(host, vid, seriesId, nextCursor, device);
+            response = await requestJson(req.url, { method: 'POST', headers: req.headers, data: req.body, forbidRedirects: true },
+                Math.min(deadline, Date.now() + 6000), signal);
+        } catch (error) {
+            if (signal.aborted) break;
+            failures += 1; hostIndex += 1;
+            if (failures >= DANMAKU_HOSTS.length) break;
+            continue;
+        }
+        if (Number(response.code ?? 0) !== 0) break;
+        const data = (response.data && typeof response.data === 'object') ? response.data : {};
+        const rows = Array.isArray(data.data_list) ? data.data_list : [];
+        for (const row of rows) { const parsed = decodeComment(row, seen); if (parsed) items.push(parsed); }
+        const info = (data.common_list_info && typeof data.common_list_info === 'object') ? data.common_list_info : {};
+        const t = Number(info.total); if (Number.isFinite(t) && t > total) total = t;
+        hasMore = info.has_more === true && typeof info.cursor === 'string' && info.cursor.length > 0 && info.cursor !== nextCursor;
+        nextCursor = hasMore ? info.cursor : '';
+        pages += 1;
+        if (rows.length === 0) break;
+        if (hasMore) await danmakuSleep(140);
+    }
+    return { seriesId, vid, count: items.length, items: items.slice(0, 200),
+        cursor: nextCursor, hasMore: Boolean(nextCursor), total };
+}
+
 
 function parseSearchInteger(value) {
     if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value.trim()))) return null;
@@ -551,9 +842,17 @@ async function consumeAppPlayResponse(response, vid, options, { signal, deadline
         if (!inline || model.key_seed) throw offlineSourceUnavailable();
         return parseAppPlayModel(model, vid, { ...options, inlineUserAgent: PRIMARY_INLINE_UA }, true);
     }
-    const readFallback = async () => {
-        const fallback = parseFallback(model.fallback_api);
+    const readFallback = async (codec) => {
+        let fallback = parseFallback(model.fallback_api);
         if (!fallback) throw Object.assign(new Error('App 接口未返回本集片源地址'), { code: 'MISSING_MODEL' });
+        if (codec) {
+            const endpoint = new URL(checkedUrl(fallback, ['fqnovel.com', 'snssdk.com']));
+            // Preserve all other query bytes; the embedded URL shim is read-only.
+            const query = endpoint.search.slice(1).split('&').filter(part => part
+                && decodeURIComponent(part.split('=')[0]) !== 'codec_type');
+            query.push('codec_type=' + codec);
+            fallback = endpoint.href.split(/[?#]/)[0] + '?' + query.join('&');
+        }
         let outer;
         try { outer = await requestJson(fallback, { headers: { 'User-Agent': VIDEO_UA } }, deadline, signal); }
         catch (error) { error.stage = 'fallback_api'; throw error; }
@@ -565,20 +864,33 @@ async function consumeAppPlayResponse(response, vid, options, { signal, deadline
     if (!inline) return parseAppPlayModel(await readFallback(), vid, options, false);
     try {
         const inlineUserAgent = route === 'video_tab' ? PRIMARY_INLINE_UA : PLAYBACK_UA;
-        return parseAppPlayModel(model, vid, { ...options, inlineUserAgent }, true);
+        const selected = parseAppPlayModel(model, vid, { ...options, inlineUserAgent }, true);
+        if (selected.codec !== 'bytevc2' || !model.fallback_api) return selected;
+        throw Object.assign(new Error('本集需要兼容的影片编码'), {
+            code: 'NO_COMPATIBLE_SOURCE', minimumPixels: Math.min(selected.width, selected.height),
+        });
     } catch (error) {
-        // Only absent encryption metadata enables this recovery path; the fallback
-        // must independently pass identity, duration, encryption and URL validation.
+        // Only a model-provided VOD endpoint may negotiate a compatible codec.
+        // It must retain the video identity, full duration and requested quality.
+        const codecRecovery = error.code === 'NO_COMPATIBLE_SOURCE';
         const duration = Number(model.video_duration);
-        if (!error.incompleteEncryptionMetadata || typeof model.video_id !== 'string' || !model.video_id.trim() || !Number.isFinite(duration) || duration <= 0
-            || !error.minimumPixels || !model.fallback_api) throw error;
-        const info = await readFallback();
-        const fallbackDuration = Number(info?.video_duration);
-        if (info?.video_id !== model.video_id || !Number.isFinite(fallbackDuration) || fallbackDuration <= 0
-            || Math.abs(fallbackDuration - duration) > 0.5) {
-            throw Object.assign(new Error('备用片源编号或完整时长无法确认，已停止取址'), { code: 'INVALID_RESPONSE' });
+        if ((!codecRecovery && !error.incompleteEncryptionMetadata) || typeof model.video_id !== 'string' || !model.video_id.trim()
+            || !Number.isFinite(duration) || duration <= 0 || (!codecRecovery && !error.minimumPixels) || !model.fallback_api) throw error;
+        for (const codec of codecRecovery ? ['1', '3'] : [null]) {
+            const info = await readFallback(codec);
+            const fallbackDuration = Number(info?.video_duration);
+            if (info?.video_id !== model.video_id || !Number.isFinite(fallbackDuration) || fallbackDuration <= 0
+                || Math.abs(fallbackDuration - duration) > 0.5) {
+                throw Object.assign(new Error('备用片源编号或完整时长无法确认，已停止取址'), { code: 'INVALID_RESPONSE' });
+            }
+            try {
+                const selected = parseAppPlayModel(info, vid, options, false, true, error.minimumPixels || 0);
+                if (!codecRecovery || selected.codec !== 'bytevc2') return selected;
+            } catch (fallbackError) {
+                if (!codecRecovery || fallbackError.code !== 'NO_COMPATIBLE_SOURCE') throw fallbackError;
+            }
         }
-        return parseAppPlayModel(info, vid, options, false, true, error.minimumPixels);
+        throw error;
     }
 }
 
@@ -613,14 +925,22 @@ function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata
     const offlineDirect = options.offlineDirect === true;
     const eligibleRows = offlineDirect ? compatibleRows.filter(row => row.codecRank < 2 && isExplicitlyClear(row.item)) : compatibleRows;
     if (offlineDirect && !eligibleRows.length) throw offlineSourceUnavailable();
-    const rows = eligibleRows.filter(row => (!dataSaver || row.codecRank < 2)
+    // Auto playback prefers the highest resolution the client can decode.
+    // Keep ByteVC2-only models visible to the existing negotiation path; never
+    // include ByteVC2 among alternatives for a directly playable rendition.
+    const autoPlayback = requestedQuality === 'auto' && !dataSaver && !offlineDirect;
+    const playableRows = autoPlayback ? eligibleRows.filter(row => row.codecRank < 2) : [];
+    const candidates = playableRows.length > 0 ? playableRows : eligibleRows;
+    const rows = candidates.filter(row => (!dataSaver || row.codecRank < 2)
         && (allowLowerQuality || meetsDownloadQuality(row, requestedQuality))).sort((a, b) => {
         if (dataSaver) {
             const aKnown = a.width > 0 && a.height > 0, bKnown = b.width > 0 && b.height > 0;
             if (aKnown !== bKnown) return Number(bKnown) - Number(aKnown);
             return (aKnown ? a.pixels - b.pixels : 0) || a.codecRank - b.codecRank;
         }
-        if (requestedQuality === 'auto') return a.codecRank - b.codecRank || b.pixels - a.pixels;
+        if (requestedQuality === 'auto') return autoPlayback && playableRows.length > 0
+            ? b.pixels - a.pixels || a.codecRank - b.codecRank
+            : a.codecRank - b.codecRank || b.pixels - a.pixels;
         const aMeets = meetsDownloadQuality(a, requestedQuality), bMeets = meetsDownloadQuality(b, requestedQuality);
         if (aMeets !== bMeets) return Number(bMeets) - Number(aMeets);
         const aPixels = Math.min(a.width, a.height), bPixels = Math.min(b.width, b.height);
@@ -700,4 +1020,4 @@ function parseAppPlayModel(info, vid, options, inline, requireEncryptionMetadata
         });
 }
 
-module.exports = { fetchAppPlayUrl, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedAccountLibraryRequest, signedNativePhoneRequest, internationalGorgon, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };
+module.exports = { fetchAppPlayUrl, fetchAppSeriesEpisodes, fetchEpisodeDanmaku, fetchEpisodeComments, parseAppPlayModel, signedSearchRequest, signedMetadataRequest, signedAccountRequest, signedAccountLibraryRequest, signedNativePhoneRequest, internationalGorgon, parseSearchInteger, preserveLargeJsonIntegers, requestJson, SEARCH_API, SEARCH_UA };

@@ -121,7 +121,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         updateLoaderReadAheadEligibility()
         autoNext = preferences.load().resolved(isPreview: false).autoNext
         pendingFormalActivation = true
-        diagnosticsID = PlaybackDiagnostics.shared.begin(context: .episode)
+        diagnosticsID = PlaybackDiagnostics.shared.begin(context: .episode, route: diagnosticRoute)
         if let diagnosticsID { PlaybackDiagnostics.shared.recordReady(id: diagnosticsID) }
         return true
     }
@@ -209,6 +209,14 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         loaderReadAheadEnabled = enabled
         loaderReadAheadMemoryOnly = memoryOnly
         loaderReadAheadRate = rate
+        // Download the whole episode behind the read-ahead window during disk-mode
+        // formal playback, so a 2x watch never rebuffers once it has been cached.
+        // Preview trials and memory-only (unmetered-off / low-power) stay bounded.
+        let cacheWholeItem = enabled && !memoryOnly && !isPreview
+        if loaderFullItemCaching != cacheWholeItem {
+            progressiveLoader?.setFullItemCachingEnabled(cacheWholeItem)
+            loaderFullItemCaching = cacheWholeItem
+        }
         traceBufferPolicy()
     }
 
@@ -293,47 +301,59 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         return true
     }
 
+    private var canInspectPlaybackContinuity: Bool {
+        !isPreview && sceneActive && hasStarted && !isLoading && !isSeeking && !reachedEnd
+            && playbackSpeed.wantsPlayback && errorMessage == nil && !isSwitchingQuality
+            && PlaybackNetworkAvailability.shared.isAvailable
+    }
+
     /// Inspect while playback still has data, rather than discovering a retired
     /// range session only after AVPlayer has drained its buffer.
     private func inspectPlaybackContinuity() {
-        let eligible = !isPreview && sceneActive && hasStarted && !isLoading && !isSeeking && !reachedEnd
-            && playbackSpeed.wantsPlayback && errorMessage == nil && !isSwitchingQuality
-            && PlaybackNetworkAvailability.shared.isAvailable
+        let eligible = canInspectPlaybackContinuity
         updateLoaderReadAheadEligibility()
         let buffer = bufferedSeconds(at: resumePosition)
         let wall = buffer / Double(effectiveSpeed)
         PlaybackNetworkPriority.shared.update(owner: networkPriorityOwner,
             constrained: eligible && wall < min(12, max(0, duration - resumePosition) / Double(effectiveSpeed)))
         progressiveLoader?.updatePlaybackBuffer(mediaSeconds: buffer, rate: effectiveSpeed)
-        guard eligible, let loader = progressiveLoader, let episode = currentEpisode else { return }
-        // A temporary slowdown may clear while the replacement is preparing.
-        // Do not replace a now-healthy item later just because it approaches EOF.
-        let remaining = max(0, duration - resumePosition)
-        if recoveryPreparation != nil, !isBuffering,
-           (duration > 0 && buffer >= remaining || (!recoveryIsTerminal && wall >= 15)) {
-            cancelRecoveryPreparation()
-            updateLoaderReadAheadEligibility()
+        guard eligible, let loader = progressiveLoader, let episode = currentEpisode else {
+            continuityPolicy.suspendObservation()
             return
         }
-        if recoveryPrepared, wall <= 2 || isBuffering {
-            adoptRecoveryPreparation()
+        if recoveryPreparation != nil {
+            let remaining = max(0, duration - resumePosition)
+            switch PlaybackContinuityPolicy.preparedAction(terminal: recoveryIsTerminal, waiting: isBuffering,
+                bufferedWallSeconds: wall, bufferedToEnd: duration > 0 && buffer >= remaining) {
+            case .discard:
+                cancelRecoveryPreparation()
+                updateLoaderReadAheadEligibility()
+            case .adopt:
+                if recoveryPrepared { adoptRecoveryPreparation() }
+            case .keep: break
+            }
             return
         }
-        guard recoveryPreparation == nil, continuityInspection == nil, stallRecovery.canPrepareRecovery else { return }
+        guard continuityInspection == nil, stallRecovery.canPrepareRecovery else { return }
         let requestGeneration = generation
         continuityInspection = Task { @MainActor [weak self] in
             let blocked = await loader.unrecoverableTerminalError()
             let terminal = await loader.recoverableTerminalError() != nil
             guard let self, !Task.isCancelled, self.generation == requestGeneration else { return }
             self.continuityInspection = nil
+            guard self.canInspectPlaybackContinuity else {
+                self.continuityPolicy.suspendObservation()
+                return
+            }
             if let blocked {
                 self.handleFailure(generation: requestGeneration, error: blocked)
                 return
             }
-            let needed = self.duration > 0 ? Double(loader.totalLength) / self.duration * Double(self.effectiveSpeed) : 0
+            let rate = Double(self.effectiveSpeed)
+            let needed = self.duration > 0 ? Double(loader.totalLength) / self.duration * rate : 0
+            let currentWall = self.bufferedSeconds(at: self.resumePosition) / rate
             guard let reason = self.continuityPolicy.update(now: ProcessInfo.processInfo.systemUptime,
-                eligible: self.sceneActive && self.playbackSpeed.wantsPlayback && !self.isSeeking && !self.isLoading,
-                terminal: terminal, waiting: self.isBuffering, bufferedWallSeconds: wall,
+                eligible: true, terminal: terminal, waiting: self.isBuffering, bufferedWallSeconds: currentWall,
                 requiredBytesPerSecond: needed, transfer: loader.transferSnapshot) else { return }
             self.prepareRecovery(episode: episode, reason: reason)
         }
@@ -351,10 +371,11 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         recoveryToken = token; recoveryService = candidate; recoveryPrepared = false
         recoveryIsTerminal = reason == .terminal
         let priorVariant = nativeVariant
+        let lookup = measuredLookup(seriesID: seriesID, episodeID: episode.id, generation: requestGeneration)
         recoveryPreparation = Task { @MainActor [weak self] in
             do {
                 let source = try await PlaybackTransferContext.$raceAlternates.withValue(true) {
-                    try await candidate.playback(seriesID: seriesID, episodeID: episode.id, fresh: true)
+                    try await lookup(candidate, true)
                 }
                 try Task.checkCancellation()
                 guard let self else { throw CancellationError() }
@@ -427,10 +448,11 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         let requestGeneration = generation
         let seriesID = series.id
         let candidateService = native.selectingPlaybackQuality(preference)
+        let lookup = measuredLookup(seriesID: seriesID, episodeID: episode.id, generation: requestGeneration)
         isSwitchingQuality = true
         qualityTask = Task { @MainActor [weak self] in
             do {
-                let source = try await candidateService.playback(seriesID: seriesID, episodeID: episode.id, fresh: false)
+                let source = try await lookup(candidateService, false)
                 try Task.checkCancellation()
                 guard let self, self.qualityGeneration == token, self.generation == requestGeneration,
                       self.currentEpisode?.id == episode.id, self.sceneActive else { return }
@@ -527,6 +549,8 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     private var didStart = false
     private var sceneActive = true
     private var retryCount = 0
+    private var longPauseRecovery = LongPauseSourceRecovery()
+    private var lastPausedPosition: Double = 0
     private var pendingResume: Double = 0
     private var preservesResumePosition = false
     private var lastSavedAt = Date.distantPast
@@ -559,13 +583,16 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     private var qualityGeneration = UUID()
     private var pendingFormalActivation = false
     private let nextPrefetcher = NativePlaybackPrefetch()
+    private let nextEpisodeWarmer = NativeEpisodeCacheWarmer()
     private var nextPrefetchState = EpisodePrefetchState()
     private var nextPrefetchTask: Task<Void, Never>?
+    private var nextPrefetchToken = UUID()
     private var prefetchNetworkAllowed = false
     private var bufferPolicy = PlaybackBufferPolicy()
     private var loaderReadAheadEnabled = false
     private var loaderReadAheadMemoryOnly = false
     private var loaderReadAheadRate: Float = 1
+    private var loaderFullItemCaching = false
 
     init(series: Series, episodes: [Episode], initialEpisodeID: String, resumeSeconds: Double,
          service: any CatalogService, onProgress: @escaping (Episode, Double, Double) -> Void,
@@ -677,6 +704,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         isSeeking = seekCoordinator.isSeeking
         pendingSeekTarget = seekCoordinator.pendingTarget
         elapsed = target
+        lastPausedPosition = target
         reachedEnd = false
         updatePlaybackHealth()
         if let request { performSeek(request) }
@@ -721,6 +749,15 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         // notification. Only a fresh user Play may reactivate it and clear the
         // stale interruption; returning to the foreground never starts playback.
         guard activateAudioForUserPlayback() else { return }
+        switch longPauseRecovery.explicitPlay(at: ProcessInfo.processInfo.systemUptime) {
+        case .refresh:
+            if let episode = currentEpisode { refreshAfterLongPause(episode) }
+            return
+        case .showExpired(let status):
+            handleFailure(generation: generation, error: CatalogError.httpStatus(status))
+            return
+        case .ordinary: break
+        }
         if PlaybackReplay.shouldRestart(position: elapsed, duration: duration, reachedEnd: reachedEnd) {
             restartFromBeginning()
         } else { resumePlayback() }
@@ -751,7 +788,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         seekCoordinator.reset()
         player.currentItem?.cancelPendingSeeks()
         if diagnosticsID == nil {
-            diagnosticsID = PlaybackDiagnostics.shared.begin(context: .replay)
+            diagnosticsID = PlaybackDiagnostics.shared.begin(context: .replay, route: diagnosticRoute)
         }
         playbackSpeed.requestPlayback()
         reachedEnd = false
@@ -778,6 +815,11 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     }
 
     func pauseAndSave() {
+        if hasStarted, !isPreview, errorMessage == nil, !reachedEnd,
+           service is NativeCatalogService {
+            if playbackSpeed.wantsPlayback { lastPausedPosition = resumePosition }
+            longPauseRecovery.pause(at: ProcessInfo.processInfo.systemUptime)
+        }
         cancelRecoveryPreparation()
         PlaybackNetworkPriority.shared.update(owner: networkPriorityOwner, constrained: false)
         clearAudioPlaybackNotice()
@@ -810,6 +852,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         clearAudioPlaybackNotice()
         cancelQualitySwitch()
         clearQualityNotice()
+        nextPrefetchState.reset()
         setLoaderReadAheadEnabled(false)
         pendingFormalActivation = false
         episodeTransitionFrame = nil
@@ -837,12 +880,16 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
                            preparedTask: Task<PlaybackSource, any Error>? = nil) {
         cancelRecoveryPreparation()
         continuityPolicy = PlaybackContinuityPolicy()
+        longPauseRecovery = LongPauseSourceRecovery()
         clearAudioPlaybackNotice()
         cancelQualitySwitch()
         cancelNextEpisodePrefetch()
+        nextPrefetchState.reset()
         if !continuingDiagnostics || diagnosticsID == nil {
             finishDiagnostics(outcome: .cancelled)
-            diagnosticsID = PlaybackDiagnostics.shared.begin(context: isPreview ? .preview : .episode)
+            diagnosticsID = PlaybackDiagnostics.shared.begin(context: isPreview ? .preview : .episode, route: diagnosticRoute)
+        } else if let id = diagnosticsID {
+            PlaybackDiagnostics.shared.beginLookup(id: id, route: diagnosticRoute)
         }
         // Capture before clearing the old item, including rapid B -> C while B is loading.
         if let frame = captureTransitionFrame() {
@@ -874,17 +921,22 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         let service = self.service
         let seriesID = series.id
         let nextPrefetcher = self.nextPrefetcher
+        let lookup = measuredLookup(seriesID: seriesID, episodeID: episode.id, generation: requestGeneration)
         loadTask = Task { [weak self] in
             do {
                 let source: PlaybackSource
                 if let preparedTask {
                     source = try await withTaskCancellationHandler { try await preparedTask.value } onCancel: { preparedTask.cancel() }
                 } else if let preparedSource { source = preparedSource }
-                else if !fresh, let opening = await nextPrefetcher.takePrepared(seriesID: seriesID, episodeID: episode.id,
-                    preference: (service as? NativeCatalogService)?.playbackQuality) {
-                    source = opening
+                else if !fresh, let opening = await nextPrefetcher.takeOpening(seriesID: seriesID, episodeID: episode.id,
+                    preference: (service as? NativeCatalogService)?.playbackQuality, service: service) {
+                    source = opening.source
                     self?.traceHealth("prefetched opening adopted")
-                } else { source = try await service.playback(seriesID: seriesID, episodeID: episode.id, fresh: fresh) }
+                } else {
+                    source = try await PlaybackTransferContext.$raceAlternates.withValue(true) {
+                        try await lookup(service, fresh)
+                    }
+                }
                 try Task.checkCancellation()
                 guard let self, self.generation == requestGeneration else { return }
                 self.configure(source: source, generation: requestGeneration)
@@ -921,17 +973,48 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         startupWatchdog = nil
     }
 
+    private func measuredLookup(seriesID: String, episodeID: String, generation: UUID)
+      -> @Sendable (any CatalogService, Bool) async throws -> PlaybackSource {
+        let id = diagnosticsID, route = diagnosticRoute
+        let report: PlaybackMeasurement.LookupReporter = { @MainActor [weak self] attempt in
+            guard let self, self.generation == generation, let id, self.diagnosticsID == id else { return }
+            PlaybackDiagnostics.shared.recordLookup(id: id, attempt: attempt)
+        }
+        return { service, fresh in
+            try await PlaybackMeasurement.$lookupReporter.withValue(report) {
+                return try await PlaybackMeasurement.measureLookup(via: route) {
+                    try await service.playback(seriesID: seriesID, episodeID: episodeID, fresh: fresh)
+                }
+            }
+        }
+    }
+
+    private var diagnosticRoute: PlaybackMeasurement.Route {
+        if service is NativeCatalogService { return .direct }
+        if service is OfflinePlaybackService { return .offline }
+        return .direct
+    }
+
     private func configure(source: PlaybackSource, generation requestGeneration: UUID) {
         nativeVariant = source.nativeStream?.variant
         let asset: AVURLAsset
+        let relayMedia = false
+        if let id = diagnosticsID {
+            let actualRoute: PlaybackMeasurement.Route
+            if source.nativeStream != nil { actualRoute = .direct }
+            else if source.url.isFileURL { actualRoute = .offline }
+            else { actualRoute = diagnosticRoute }
+            PlaybackDiagnostics.shared.receivedSource(id: id, route: actualRoute)
+        }
         if let stream = source.nativeStream {
             let resourceLoader = NativeMediaAssetLoader(stream: stream)
             progressiveLoader = resourceLoader
             asset = resourceLoader.makeAsset()
-        } else if source.headers.isEmpty {
+        } else if source.headers.isEmpty && !relayMedia {
             asset = AVURLAsset(url: source.url)
         } else {
-            let resourceLoader = AuthenticatedMediaLoader(url: source.url, headers: source.headers)
+            let resourceLoader = AuthenticatedMediaLoader(url: source.url, headers: source.headers,
+                resumesInterruptedRanges: relayMedia)
             loader = resourceLoader
             asset = resourceLoader.makeAsset()
         }
@@ -963,7 +1046,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
                 guard let self, self.generation == requestGeneration, self.player.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay: self.ready(generation: requestGeneration)
-                case .failed: self.handleFailure(generation: requestGeneration, error: self.mediaFailure(item.error))
+                case .failed: self.handleFailure(generation: requestGeneration, error: await self.mediaFailure(item.error))
                 default: break
                 }
             }
@@ -990,7 +1073,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
             let failure = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.handleFailure(generation: requestGeneration, error: self.mediaFailure(failure))
+                self.handleFailure(generation: requestGeneration, error: await self.mediaFailure(failure))
             }
         }
         player.replaceCurrentItem(with: item)
@@ -1039,9 +1122,29 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         }
     }
 
+    private func refreshAfterLongPause(_ episode: Episode) {
+        let position = pendingSeekTarget ?? max(lastPausedPosition, resumePosition)
+        if let id = diagnosticsID { PlaybackDiagnostics.shared.recordFailure(id: id, recovered: true) }
+        traceHealth("refresh expired source after long pause")
+        retryCount = 1
+        beginLoad(episode, position: position, fresh: true, autoplay: true,
+                  continuingDiagnostics: true, preservingPosition: true)
+    }
+
     private func handleFailure(generation requestGeneration: UUID, error: (any Error)? = nil) {
         guard generation == requestGeneration, let episode = currentEpisode else { return }
         if error is CancellationError { return }
+        if hasStarted, !isLoading {
+            let lastNetworkRead = progressiveLoader?.transferSnapshot.lastValidatedForegroundRequestStartedAt
+                ?? loader?.lastValidatedForegroundRequestStartedAt
+            switch longPauseRecovery.failure(error, at: ProcessInfo.processInfo.systemUptime, lastValidatedRequestStartedAt: lastNetworkRead) {
+            case .waitForPlay: return
+            case .refresh:
+                refreshAfterLongPause(episode)
+                return
+            case .ordinary: break
+            }
+        }
         cancelStartupWatchdog()
         let willRetry: Bool
         if hasStarted && !isLoading {
@@ -1118,12 +1221,11 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     }
 
     private func bufferedSeconds(at position: Double) -> Double {
-        player.currentItem?.loadedTimeRanges.reduce(0.0) { best, value in
+        let ranges: [PlaybackBufferedRange] = player.currentItem?.loadedTimeRanges.map { value in
             let range = value.timeRangeValue
-            let start = range.start.seconds, end = CMTimeRangeGetEnd(range).seconds
-            guard start.isFinite, end.isFinite, start <= position + 0.25, end > position else { return best }
-            return max(best, end - position)
-        } ?? 0
+            return PlaybackBufferedRange(start: range.start.seconds, end: CMTimeRangeGetEnd(range).seconds)
+        } ?? []
+        return PlaybackBufferedRanges.contiguousSeconds(at: position, in: ranges)
     }
 
     private func updateNextEpisodePrefetch() {
@@ -1138,23 +1240,74 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         case .cancel: cancelNextEpisodePrefetch()
         case .prepare(let episodeID):
             nextPrefetchTask?.cancel()
+            let token = UUID()
+            nextPrefetchToken = token
             let service = service, seriesID = series.id, prefetcher = nextPrefetcher, rate = effectiveSpeed
-            nextPrefetchTask = Task(priority: .utility) {
+            let currentID = currentEpisode.id
+            traceHealth("next opening preparation started")
+            traceNextOpeningWindow("start")
+            nextPrefetchTask = Task(priority: .utility) { [weak self] in
                 do {
-                    try Task.checkCancellation()
-                    _ = try await prefetcher.prepare(seriesID: seriesID, episodeID: episodeID, service: service, warmOpening: true, playbackRate: rate)
-                } catch { /* Optional work cannot become a visible playback error. */ }
+                    try await prefetcher.prepare(seriesID: seriesID, episodeID: episodeID, service: service,
+                                                 warmOpening: true, playbackRate: rate)
+                    let expires = await prefetcher.openingExpiration(seriesID: seriesID, episodeID: episodeID)
+                    guard let self, !Task.isCancelled, self.nextPrefetchToken == token else { return }
+                    self.nextPrefetchState.prepared(episodeID: currentID, nextEpisodeID: episodeID, expiresAt: expires)
+                    self.traceHealth("next opening prepared")
+                } catch {
+                    guard let self, !Task.isCancelled, self.nextPrefetchToken == token else { return }
+                    self.nextPrefetchState.failed(episodeID: currentID, nextEpisodeID: episodeID, error: error)
+                    self.traceHealth("next opening preparation failed")
+                }
             }
+            // Behind the instant-start opening, fully download the next couple of
+            // episodes to disk so continuing to watch never rebuffers.
+            startUpcomingEpisodeCaching()
         }
     }
 
-    private func cancelNextEpisodePrefetch() {
-        nextPrefetchState.reset()
-        nextPrefetchTask?.cancel()
-        nextPrefetchTask = nil
+    /// The next up-to-N available episodes after the current one, in order.
+    private func upcomingEpisodeIDs(limit: Int) -> [String] {
+        guard let currentEpisode, let index = episodes.firstIndex(where: { $0.id == currentEpisode.id }) else { return [] }
+        return Array(episodes.dropFirst(index + 1).lazy.filter(\.isAvailable).prefix(limit).map(\.id))
     }
 
-    private func mediaFailure(_ error: (any Error)?) -> (any Error)? {
+    private func startUpcomingEpisodeCaching() {
+        guard let native = service as? NativeCatalogService else { return }
+        let plan = upcomingEpisodeIDs(limit: 2)
+        guard !plan.isEmpty else { return }
+        let seriesID = series.id, rate = effectiveSpeed, warmer = nextEpisodeWarmer
+        Task { await warmer.warm(episodeIDs: plan, seriesID: seriesID, service: native, allowed: true, rate: rate) }
+    }
+
+    private func traceNextOpeningWindow(_ event: String) {
+        #if DEBUG
+        guard ProcessInfo.processInfo.arguments.contains("-playback-health-diagnostics") else { return }
+        let ranges = player.currentItem?.loadedTimeRanges.suffix(3).map { value in
+            let range = value.timeRangeValue
+            return String(format: "%.6f–%.6f", range.start.seconds, CMTimeRangeGetEnd(range).seconds)
+        }.joined(separator: ",") ?? ""
+        traceHealth(String(format: "next opening window %@ elapsed=%.6f live=%.6f duration=%.6f ahead=%.6f playing=%d waiting=%d allowed=%d recovery=%d ranges=%@",
+            event, elapsed, player.currentTime().seconds, duration, bufferedSeconds(at: elapsed), isPlaying,
+            isBuffering, prefetchNetworkAllowed, recoveryPreparation != nil, ranges))
+        #endif
+    }
+
+    private func cancelNextEpisodePrefetch(caller: String = #function) {
+        if nextPrefetchTask != nil { traceNextOpeningWindow("stop \(caller)") }
+        nextPrefetchState.suspend()
+        nextPrefetchToken = UUID()
+        nextPrefetchTask?.cancel()
+        nextPrefetchTask = nil
+        let warmer = nextEpisodeWarmer
+        Task { await warmer.cancel() }
+    }
+
+    private func mediaFailure(_ error: (any Error)?) async -> (any Error)? {
+        if let status = loader?.lastTerminalStatus {
+            return status == 401 ? CatalogError.unauthorized : CatalogError.httpStatus(status)
+        }
+        if let confirmed = await progressiveLoader?.unrecoverableTerminalError() { return confirmed }
         var current = error as NSError?
         for _ in 0..<8 {
             guard let value = current else { break }

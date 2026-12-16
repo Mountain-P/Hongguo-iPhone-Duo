@@ -56,16 +56,17 @@ public actor NativeProgressiveMedia {
     private let failedRoutes = FailedPlaybackRoutes()
     private var access: UInt64 = 0
     private let now: @Sendable () -> Date
+    private let waitForAlternate: @Sendable () async throws -> Void
     private let makeFetcher: @Sendable (NativeMediaSource) throws -> any NativeRangeFetching
 
     public init() {
-        now = Date.init
-        makeFetcher = { try NativeRangeHTTP(source: $0) }
+        self.init(makeFetcher: { try NativeRangeHTTP(source: $0) })
     }
 
     init(now: @escaping @Sendable () -> Date = Date.init,
+         waitForAlternate: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .milliseconds(250)) },
          makeFetcher: @escaping @Sendable (NativeMediaSource) throws -> any NativeRangeFetching) {
-        self.now = now; self.makeFetcher = makeFetcher
+        self.now = now; self.waitForAlternate = waitForAlternate; self.makeFetcher = makeFetcher
     }
 
     public func prepare(source: NativeMediaSource, episodeID: String, fresh: Bool = false) async throws -> NativeMediaStream {
@@ -97,7 +98,7 @@ public actor NativeProgressiveMedia {
             candidates.insert(preferred, at: 0)
             candidates.append(failed)
         }
-        if fresh, PlaybackTransferContext.raceAlternates, candidates.count > 1 {
+        if PlaybackTransferContext.raceAlternates, candidates.count > 1 {
             // Race at most two independently validated streams. Their bytes and
             // decryption plans are never shared. The losing preparation is cancelled.
             let pair = Array(candidates.prefix(2))
@@ -105,8 +106,8 @@ public actor NativeProgressiveMedia {
                 return try await withThrowingTaskGroup(of: NativeMediaStream.self) { group in
                     for (index, candidate) in pair.enumerated() {
                         group.addTask {
-                            if index > 0 { try await Task.sleep(for: .milliseconds(250)) }
-                            return try await self.prepare(source: candidate, episodeID: episodeID, fresh: true, deadline: deadline)
+                            if index > 0 { try await self.waitForAlternate() }
+                            return try await self.prepare(source: candidate, episodeID: episodeID, fresh: fresh, deadline: deadline)
                         }
                     }
                     defer { group.cancelAll() }
@@ -159,12 +160,13 @@ public actor NativeProgressiveMedia {
         let request = UUID(); requests[key] = request
         let byteLimit = NativePrefetchContext.maximumBytes
         let route = PlaybackRoute(episodeID: episodeID, preference: source.preference)
-        let host = source.url.host?.lowercased(), routes = failedRoutes, now = now
+        let host = source.url.host?.lowercased(), routes = failedRoutes
+        let currentDate = self.now
         do {
             let stream = try await withThrowingTaskGroup(of: NativeMediaStream.self) { group in
                 group.addTask {
                     try await self.prepare(source: source, fetcher: fetcher, byteLimit: byteLimit, diskCache: .shared) {
-                        if let host { routes.record(host, for: route, now: now()) }
+                        if let host { routes.record(host, for: route, now: currentDate()) }
                     }
                 }
                 group.addTask {
@@ -298,6 +300,7 @@ public actor NativeMediaStream: Hashable {
     public nonisolated let variant: NativeMediaVariant
     public nonisolated var assetURL: URL { URL(string: "hongguo-native://\(id.uuidString.lowercased())/video.mp4")! }
     private let fetcher: any NativeRangeFetching
+    private nonisolated let transferHealth: NativeTransferHealth
     private let plan: NativeMP4StreamPlan
     private let prefix: Data
     private let diskCache: NativeChunkDiskCache?
@@ -327,6 +330,7 @@ public actor NativeMediaStream: Hashable {
     private struct Waiter {
         let continuation: CheckedContinuation<RawChunk, any Error>
         let demand: Bool
+        let retriesTransientReads: Bool
     }
     private struct Flight {
         let id: UUID
@@ -342,6 +346,7 @@ public actor NativeMediaStream: Hashable {
     init(totalLength: Int, fetcher: any NativeRangeFetching, plan: NativeMP4StreamPlan, validators: NativeRangeValidators, prefix: Data, preparationByteCount: Int? = nil,
          variant: NativeMediaVariant, diskCache: NativeChunkDiskCache? = nil, onRouteFailure: (@Sendable () -> Void)? = nil) {
         self.id = UUID(); self.totalLength = totalLength; self.fetcher = fetcher; self.plan = plan; self.validators = validators; self.prefix = prefix
+        self.transferHealth = (fetcher as? NativeRangeHTTP)?.health ?? NativeTransferHealth()
         self.preparationByteCount = preparationByteCount ?? prefix.count
         self.mediaDuration = NativeMovieDuration.seconds(in: prefix)
         self.variant = variant
@@ -360,7 +365,7 @@ public actor NativeMediaStream: Hashable {
     public func trimCachedChunks() { cache.removeAll(); cacheBytes = 0 }
 
     public nonisolated var transferSnapshot: PlaybackTransferSnapshot {
-        (fetcher as? NativeRangeHTTP)?.health.snapshot ?? .init()
+        transferHealth.snapshot
     }
 
     public nonisolated func noteBufferStarvation() {
@@ -377,19 +382,21 @@ public actor NativeMediaStream: Hashable {
         return permanentFailure
     }
 
-    public func read(range: Range<Int>) async throws -> Data {
+    public func read(range: Range<Int>, retriesTransientReads: Bool = false) async throws -> Data {
         try Task.checkCancellation()
         guard range.lowerBound >= 0, range.upperBound <= totalLength else { throw NativeProgressiveError.invalidRange }
         guard !range.isEmpty else { return Data() }
         // The resource loader requests bounded windows; reject accidental whole-file buffering.
         guard range.count <= 8 * 1024 * 1024 else { throw NativeProgressiveError.invalidRange }
         if let permanentFailure { throw permanentFailure }
-        var output = Data(); output.reserveCapacity(range.count)
+        if range == 0..<prefix.count { return prefix }
+        var output = Data()
         var offset = range.lowerBound
         while offset < range.upperBound {
             try Task.checkCancellation()
             if offset < prefix.count {
                 let end = min(range.upperBound, prefix.count)
+                output.reserveCapacity(range.count)
                 output.append(prefix[offset..<end]); offset = end; continue
             }
             let index = offset / chunkSize
@@ -398,7 +405,7 @@ public actor NativeMediaStream: Hashable {
             if var cached = cache[index] {
                 access &+= 1; cached.access = access; cache[index] = cached; chunk = cached.data
             } else {
-                let raw = try await sharedChunk(index: index, range: start..<end, wantsClearBytes: true)
+                let raw = try await sharedChunk(index: index, range: start..<end, wantsClearBytes: true, retriesTransientReads: retriesTransientReads)
                 try Task.checkCancellation()
                 if let permanentFailure { throw permanentFailure }
                 // A demand may have joined a raw-only prefetch while its disk write
@@ -409,6 +416,8 @@ public actor NativeMediaStream: Hashable {
             try Task.checkCancellation()
             if let permanentFailure { throw permanentFailure }
             let upper = min(range.upperBound, end)
+            if range == start..<end, chunk.startIndex == 0 { return chunk }
+            if output.isEmpty { output.reserveCapacity(range.count) }
             output.append(chunk[(offset - start)..<(upper - start)])
             offset = upper
         }
@@ -470,7 +479,7 @@ public actor NativeMediaStream: Hashable {
         return clear
     }
 
-    private func sharedChunk(index: Int, range: Range<Int>, wantsClearBytes: Bool) async throws -> RawChunk {
+    private func sharedChunk(index: Int, range: Range<Int>, wantsClearBytes: Bool, retriesTransientReads: Bool = false) async throws -> RawChunk {
         if let permanentFailure { throw permanentFailure }
         let waiter = UUID()
         return try await withTaskCancellationHandler {
@@ -483,13 +492,13 @@ public actor NativeMediaStream: Hashable {
                         continuation.resume(returning: RawChunk(data: raw, storedOnDisk: false))
                         return
                     }
-                    flight.waiters[waiter] = Waiter(continuation: continuation, demand: wantsClearBytes)
+                    flight.waiters[waiter] = Waiter(continuation: continuation, demand: wantsClearBytes, retriesTransientReads: retriesTransientReads)
                     flight.wantsClearBytes = flight.wantsClearBytes || wantsClearBytes
                     flights[index] = flight
                 } else {
                     let id = UUID()
                     flights[index] = Flight(id: id, task: nil,
-                        waiters: [waiter: Waiter(continuation: continuation, demand: wantsClearBytes)],
+                        waiters: [waiter: Waiter(continuation: continuation, demand: wantsClearBytes, retriesTransientReads: retriesTransientReads)],
                         wantsClearBytes: wantsClearBytes, raw: nil)
                     let task = Task { [weak self] in
                         guard let self else { return }
@@ -509,6 +518,58 @@ public actor NativeMediaStream: Hashable {
         if flight.waiters.isEmpty {
             flights.removeValue(forKey: index); flight.task?.cancel()
         } else { flights[index] = flight }
+    }
+
+    private func hasPlaybackWaiter(index: Int, id: UUID) -> Bool {
+        guard let flight = flights[index], flight.id == id else { return false }
+        return flight.waiters.values.contains(where: \.retriesTransientReads)
+    }
+
+    private func fetchTimed(_ range: Range<Int>) async throws -> (NativeRangeResponse, Double) {
+        let start = ProcessInfo.processInfo.systemUptime
+        return (try await fetcher.fetch(range: range), start)
+    }
+
+    /// A single shared chunk flight retains its AVFoundation readers through a brief outage.
+    /// Only the retry path creates a timer. The budget includes the first request and all
+    /// subsequent delays and transfers; a slow successful first transfer is unaffected.
+    private func fetchForWaiters(index: Int, range: Range<Int>, id: UUID) async throws -> (NativeRangeResponse, Double) {
+        let deadline = ContinuousClock.now + .seconds(9)
+        do { return try await fetchTimed(range) }
+        catch {
+            try Task.checkCancellation()
+            guard hasPlaybackWaiter(index: index, id: id), ContinuousClock.now < deadline,
+                  PlaybackRecovery.shouldRetry(error, attempt: 0) else { throw error }
+            transferHealth.setForegroundRetry(id, active: true)
+            defer { transferHealth.setForegroundRetry(id, active: false) }
+            return try await withThrowingTaskGroup(of: (NativeRangeResponse, Double).self) { group in
+                group.addTask { [self] in
+                    var lastError = error
+                    for delay in [Duration.milliseconds(500), .seconds(1), .seconds(2), .seconds(3)] {
+                        guard ContinuousClock.now + delay < deadline else { throw lastError }
+                        try await Task.sleep(for: delay)
+                        guard await hasPlaybackWaiter(index: index, id: id) else { throw lastError }
+                        do {
+                            return try await PlaybackTransferContext.$isBackground.withValue(false) {
+                                try await self.fetchTimed(range)
+                            }
+                        } catch {
+                            try Task.checkCancellation()
+                            guard PlaybackRecovery.shouldRetry(error, attempt: 0) else { throw error }
+                            lastError = error
+                        }
+                    }
+                    throw lastError
+                }
+                group.addTask {
+                    try await Task.sleep(until: deadline, clock: .continuous)
+                    throw NativeMediaError.network
+                }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else { throw CancellationError() }
+                return result
+            }
+        }
     }
 
     private func fetchChunk(index: Int, range: Range<Int>, id: UUID) async {
@@ -531,20 +592,25 @@ public actor NativeMediaStream: Hashable {
                 else { committedDiskIndices.remove(index); recentDiskIndices.removeAll { $0 == index } }
             }
             let hitDisk = raw != nil
+            var requestStart: Double?
             if raw == nil {
-                let response = try await fetcher.fetch(range: range)
+                let (response, start) = try await fetchForWaiters(index: index, range: range, id: id)
                 try Task.checkCancellation()
                 guard flights[index]?.id == id else { return }
                 try NativeProgressiveMedia.validate(response, requested: range, total: totalLength, validators: validators)
                 if validators.etag == nil { validators.etag = response.validators.etag }
                 if validators.lastModified == nil { validators.lastModified = response.validators.lastModified }
                 raw = response.data
+                requestStart = start
             }
             guard let raw, raw.count == range.count else { throw NativeProgressiveError.invalidRange }
             flights[index]?.raw = raw
             if flights[index]?.wantsClearBytes == true { _ = try cacheClearChunk(raw, index: index, range: range) }
             try Task.checkCancellation()
             guard flights[index]?.id == id else { return }
+            if let requestStart, hasPlaybackWaiter(index: index, id: id) {
+                transferHealth.validatedForegroundRequest(startedAt: requestStart)
+            }
             if let current = flights[index], current.waiters.values.contains(where: \.demand) {
                 // Playback never waits for the optional disk write. Keep only speculative
                 // consumers waiting for commit, since read-ahead must stop on write failure.

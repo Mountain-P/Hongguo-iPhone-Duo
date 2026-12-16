@@ -16,16 +16,45 @@ public actor NativePlaybackPrefetch {
     public static let maximumPreparationBytes = 1024 * 1024
     private var operation: Task<Void, any Error>?
     private var generation = UUID()
-    private var prepared: (series: String, episode: String, source: PlaybackSource, expires: Double)?
+    public struct Opening: Sendable {
+        public let source: PlaybackSource
+    }
+    private var prepared: (series: String, episode: String, scope: UUID?, opening: Opening, expires: Double)?
+
+    public func openingExpiration(seriesID: String, episodeID: String) -> Double? {
+        guard let prepared, prepared.series == seriesID, prepared.episode == episodeID else { return nil }
+        return prepared.expires
+    }
 
     public func takePrepared(seriesID: String, episodeID: String, preference: NativePlaybackQuality? = nil) async -> PlaybackSource? {
+        await takeOpening(seriesID: seriesID, episodeID: episodeID, preference: preference)?.source
+    }
+
+    public func takeOpening(seriesID: String, episodeID: String, preference: NativePlaybackQuality? = nil,
+                            service: (any CatalogService)? = nil) async -> Opening? {
+        guard let opening = await matchingOpening(seriesID: seriesID, episodeID: episodeID, preference: preference,
+                                                   scope: service.flatMap(Self.scope), consume: true) else { return nil }
+        if let local = await service?.offlinePlayback?.source(seriesID: seriesID, episodeID: episodeID) {
+            return Opening(source: local)
+        }
+        return opening
+    }
+
+    private static func scope(_ service: any CatalogService) -> UUID? {
+        (service as? NativeCatalogService)?.openingScope
+    }
+
+    private func matchingOpening(seriesID: String, episodeID: String, preference: NativePlaybackQuality?,
+                                 scope: UUID?, consume: Bool) async -> Opening? {
         guard let value = prepared, value.series == seriesID, value.episode == episodeID,
-              value.expires > ProcessInfo.processInfo.systemUptime,
-              let stream = value.source.nativeStream,
-              preference.map({ $0 == stream.variant.preference }) ?? true, await stream.isReusable,
-              prepared?.source.nativeStream?.id == stream.id else { return nil }
-        prepared = nil
-        return value.source
+              scope == nil || scope == value.scope, value.expires > ProcessInfo.processInfo.systemUptime else { return nil }
+        if let stream = value.opening.source.nativeStream {
+            let owner = generation
+            guard preference.map({ $0 == stream.variant.preference }) ?? true, await stream.isReusable,
+                  owner == generation, prepared != nil else { return nil }
+        } else { return nil }
+        if consume { prepared = nil }
+        return value.opening
     }
 
     public init() {}
@@ -36,16 +65,27 @@ public actor NativePlaybackPrefetch {
                         allowed: Bool = true, warmOpening: Bool = false, playbackRate: Float = 1) async throws -> Outcome {
         // A stale caller must not cancel the operation owned by a newer caller.
         try Task.checkCancellation()
-        cancel()
-        guard allowed else { return .skipped }
+        guard allowed else { cancel(); return .skipped }
         try validateID(seriesID); try validateID(episodeID)
-        try Task.checkCancellation()
+        let scope = Self.scope(service)
+        if warmOpening, let scope, prepared?.scope == scope {
+            let owner = generation
+            let existing = await matchingOpening(seriesID: seriesID, episodeID: episodeID,
+                preference: (service as? NativeCatalogService)?.playbackQuality, scope: scope, consume: false)
+            try Task.checkCancellation()
+            guard owner == generation else { throw CancellationError() }
+            if existing != nil { return .prepared }
+        }
+        cancel()
         let request = generation
         let task = Task(priority: .utility) {
             try await NativePrefetchContext.$maximumBytes.withValue(Self.maximumPreparationBytes) {
                 let source = try await service.playback(seriesID: seriesID, episodeID: episodeID, fresh: false)
                 try Task.checkCancellation()
-                guard let stream = source.nativeStream else { throw PlaybackPrefetchError.unsupported }
+                if source.url.isFileURL, service.offlinePlayback != nil { return }
+                guard let stream = source.nativeStream else {
+                    throw PlaybackPrefetchError.unsupported
+                }
                 if warmOpening {
                     let count = PlaybackReadAheadBudget.bytes(totalLength: stream.totalLength, duration: stream.mediaDuration,
                         rate: playbackRate, wallSeconds: 12, minimum: 2 * 1024 * 1024, maximum: 8 * 1024 * 1024)
@@ -62,7 +102,7 @@ public actor NativePlaybackPrefetch {
                         }
                     }
                     try Task.checkCancellation()
-                    self.remember(source, seriesID: seriesID, episodeID: episodeID, generation: request)
+                    self.remember(source, seriesID: seriesID, episodeID: episodeID, scope: scope, generation: request)
                 }
             }
         }
@@ -79,9 +119,9 @@ public actor NativePlaybackPrefetch {
         }
     }
 
-    private func remember(_ source: PlaybackSource, seriesID: String, episodeID: String, generation request: UUID) {
+    private func remember(_ source: PlaybackSource, seriesID: String, episodeID: String, scope: UUID?, generation request: UUID) {
         guard request == generation else { return }
-        prepared = (seriesID, episodeID, source, ProcessInfo.processInfo.systemUptime + 30)
+        prepared = (seriesID, episodeID, scope, Opening(source: source), ProcessInfo.processInfo.systemUptime + 45)
     }
 
     public func cancel() {
