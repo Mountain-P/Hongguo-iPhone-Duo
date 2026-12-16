@@ -89,12 +89,11 @@ public struct NativeCatalogService: CatalogService {
         try validateID(episodeID)
         try Task.checkCancellation()
         let file = try NativeOfflineFile(destination: destination, maximumBytes: maximumBytes)
-        let entry: NativeCatalogEntry
-        do {
-            entry = try await loadDetail(id: seriesID)
-        } catch where PlaybackRecovery.shouldRetry(error, attempt: 0) {
-            entry = try await loadDetail(id: seriesID)
-        }
+        // The single transient catalogue retry now lives inside loadDetail's
+        // website fetch, so a flaky detail response is retried once there and the
+        // retry is shared with the playback path; no second whole-detail attempt
+        // is needed here.
+        let entry = try await loadDetail(id: seriesID)
         guard entry.detail.series.id == seriesID,
               let episode = entry.detail.episodes.first(where: { $0.id == episodeID }) else { throw CatalogError.invalidID }
         guard episode.isAvailable else { throw CatalogError.protectedPlayback }
@@ -195,20 +194,78 @@ public struct NativeCatalogService: CatalogService {
     private func loadDetail(id: String) async throws -> NativeCatalogEntry {
         try validateID(id)
         try Task.checkCancellation()
-        var components = URLComponents(url: DirectWebService.siteURL.appendingPathComponent("detail"), resolvingAgainstBaseURL: false)!
-        components.queryItems = [.init(name: "series_id", value: id)]
-        var request = URLRequest(url: components.url!)
-        request.setValue(DirectWebService.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(DirectWebService.siteURL.absoluteString + "/", forHTTPHeaderField: "Referer")
-        request.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
-        request.setValue("text/html", forHTTPHeaderField: "Accept")
-        let data = try await load(request, using: transport)
-        guard let html = String(data: data, encoding: .utf8) else { throw CatalogError.malformedResponse }
-        let entry = try NativeCatalogParser.detail(html: html, seriesID: id)
-        try Task.checkCancellation()
-        let resolved = await Self.applyingAppEpisodes(to: entry, seriesID: id)
+        let resolved: NativeCatalogEntry
+        do {
+            // Preferred path: scrape the website series card, then overlay the
+            // App player API's authoritative run on top of it.
+            let website = try await websiteDetail(id: id)
+            try Task.checkCancellation()
+            resolved = await Self.applyingAppEpisodes(to: website, seriesID: id)
+        } catch let error where !(error is CancellationError) {
+            // The per-series website detail page is migrating to client-side
+            // rendering: its server markup now intermittently omits the
+            // _ROUTER_DATA blob the parser needs, so a scrape that used to work
+            // throws malformedResponse on an otherwise healthy series (and a
+            // plain reload only sometimes lands on an edge that still renders it
+            // server-side). The App player API (multi_video_detail) still returns
+            // the authoritative episode run and content_type, so rebuild a minimal
+            // playable entry from it rather than failing. The series card metadata
+            // (title/cover) is the only thing lost until the website responds with
+            // SSR again. Only when the App API cannot supply the run either does
+            // the original website error stand.
+            guard let entry = await Self.appOnlyEntry(seriesID: id) else { throw error }
+            resolved = entry
+        }
         await cache.store(resolved)
         return resolved
+    }
+
+    /// Fetches and parses the public website detail page, retrying once on a
+    /// transient transport failure. A missing _ROUTER_DATA blob (malformedResponse)
+    /// is terminal here: it is not edge jitter but the client-rendering migration,
+    /// so the caller drops straight to the App-only entry instead of paying for a
+    /// second round trip that cannot add the blob back.
+    private func websiteDetail(id: String) async throws -> NativeCatalogEntry {
+        func attempt() async throws -> NativeCatalogEntry {
+            try Task.checkCancellation()
+            var components = URLComponents(url: DirectWebService.siteURL.appendingPathComponent("detail"), resolvingAgainstBaseURL: false)!
+            components.queryItems = [.init(name: "series_id", value: id)]
+            var request = URLRequest(url: components.url!)
+            request.setValue(DirectWebService.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue(DirectWebService.siteURL.absoluteString + "/", forHTTPHeaderField: "Referer")
+            request.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
+            request.setValue("text/html", forHTTPHeaderField: "Accept")
+            let data = try await load(request, using: transport)
+            guard let html = String(data: data, encoding: .utf8) else { throw CatalogError.malformedResponse }
+            return try NativeCatalogParser.detail(html: html, seriesID: id)
+        }
+        do {
+            return try await attempt()
+        } catch let error where PlaybackRecovery.shouldRetry(error, attempt: 0) {
+            return try await attempt()
+        }
+    }
+
+    /// Builds a minimal, playable catalogue entry from the App player API alone,
+    /// for when the website detail page cannot be parsed. It carries the complete
+    /// episode run, availability and content_type — everything the playback path
+    /// checks — but no series card metadata (an empty title/cover), which the
+    /// website supplies when it is reachable. Returns nil when the App API cannot
+    /// describe the series, so the caller surfaces the original website error
+    /// instead of serving a half-built entry.
+    static func appOnlyEntry(seriesID: String) async -> NativeCatalogEntry? {
+        guard let app = try? await NativeJSRuntime().seriesEpisodes(seriesID: seriesID),
+              !app.episodes.isEmpty else { return nil }
+        let candidate = app.contentType.isEmpty ? (app.episodes.first?.contentType ?? "") : app.contentType
+        guard (1...16).contains(candidate.utf8.count),
+              candidate.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+        let episodes = app.episodes.map { episode in
+            Episode(id: episode.vid, number: episode.index,
+                    title: "第 \(episode.index) 集", isAvailable: episode.available)
+        }
+        let detail = SeriesDetail(series: Series(id: seriesID, title: ""),
+                                  episodes: episodes, reportedEpisodeCount: app.episodeCount)
+        return NativeCatalogEntry(detail: detail, contentType: candidate)
     }
 
     /// Replaces the website's short, preview-limited episode list with the App player

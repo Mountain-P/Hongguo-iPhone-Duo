@@ -417,6 +417,45 @@ struct NativeCatalogTests {
     }
 
     @Test
+    func aClientRenderedDetailPageWithoutRouterDataFallsBackToTheAppRunThenSurfacesMalformedWhenUnavailable() async throws {
+        // Reproduces the upstream migration behind the reported playback error:
+        // the per-series detail page now returns 200 with no _ROUTER_DATA (it is
+        // client-rendered), so the scrape cannot build an entry. loadDetail drops
+        // to the App player API; with no real App run reachable in this environment
+        // (the synthetic id never resolves), the original malformedResponse must
+        // still surface rather than a silently empty catalogue entry, and nothing
+        // reaches source resolution.
+        let transport = NativeCatalogueTransport(body: "<!doctype html><html><body><div id=\"app\"></div></body></html>")
+        let recorder = NativePreparationRecorder()
+        let service = NativeCatalogService(transport: transport) { episodeID, contentType, fresh in
+            await recorder.prepare(episodeID: episodeID, contentType: contentType, fresh: fresh)
+        }
+        await #expect(throws: CatalogError.malformedResponse) {
+            _ = try await service.detail(id: "100")
+        }
+        await #expect(throws: CatalogError.malformedResponse) {
+            _ = try await service.playback(seriesID: "100", episodeID: "200", fresh: false)
+        }
+        #expect(await recorder.calls.isEmpty)
+    }
+
+    @Test
+    func aTransientWebsiteFailureIsRetriedOnceBeforeTheAppFallback() async throws {
+        // A one-off 5xx is edge jitter, not the client-rendering migration, so the
+        // website fetch gets a single retry and recovers the full SSR card on the
+        // second response — no App fallback, no lost metadata.
+        let transport = NativeCatalogueTransport(body: try nativeCatalogueHTML(), firstStatus: 503)
+        let recorder = NativePreparationRecorder()
+        let service = NativeCatalogService(transport: transport) { episodeID, contentType, fresh in
+            await recorder.prepare(episodeID: episodeID, contentType: contentType, fresh: fresh)
+        }
+        let detail = try await service.detail(id: "100")
+        #expect(detail.series.title == "原生完整目錄")
+        #expect(detail.episodes.map(\.id) == ["200", "201", "202", "203"])
+        #expect(await transport.requests.count == 2)
+    }
+
+    @Test
     func episodeWarmerResolvesEachPlannedUpcomingEpisodeOnceAndDedupesAndCancels() async throws {
         let transport = NativeCatalogueTransport(body: try nativeCatalogueHTML(episodes: ["200", "201", "202", "203"], accessible: 4))
         let recorder = NativePreparationRecorder()
