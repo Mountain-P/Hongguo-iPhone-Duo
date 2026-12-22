@@ -927,6 +927,7 @@ struct PlayerScreen: View {
 
     private var episodePicker: some View {
         NavigationStack {
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 12)], spacing: 12) {
                     ForEach(model.episodes) { episode in
@@ -945,6 +946,7 @@ struct PlayerScreen: View {
                         }
                         .disabled(!episode.isAvailable)
                         .accessibilityLabel("第 \(episode.number) 集\(episode.isAvailable ? "" : "，來源未提供")")
+                        .id(episode.id)
                     }
                 }
                 .padding(20)
@@ -957,6 +959,13 @@ struct PlayerScreen: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showingEpisodes = false } label: { Label("完成", systemImage: "checkmark") }
                 }
+            }
+            .onAppear {
+                // Open where the viewer is, not episode 1 — short-drama runs are
+                // often 60–100+ episodes, so landing on the current one matters.
+                guard let current = model.currentEpisode?.id else { return }
+                DispatchQueue.main.async { proxy.scrollTo(current, anchor: .center) }
+            }
             }
         }
         .presentationDetents([.medium, .large])
