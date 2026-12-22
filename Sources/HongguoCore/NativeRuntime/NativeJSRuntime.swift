@@ -189,23 +189,40 @@ final class NativeJSRuntime: @unchecked Sendable {
         context.setObject(complete, forKeyedSubscript: "_nativeComplete" as NSString)
         context.setObject(readIdentity, forKeyedSubscript: "_nativeReadPlaybackIdentity" as NSString)
         context.setObject(writeIdentity, forKeyedSubscript: "_nativeWritePlaybackIdentity" as NSString)
-        let modules = ["buffer": "buffer/index", "base64-js": "base64-js/index", "ieee754": "ieee754/index",
-                       "app-source": "app-source", "playback-device": "playback-device", "playback-recovery": "playback-recovery",
-                       "playback-signature": "playback-signature", "playback-v5": "playback-v5", "sm3": "sm3", "download-quality": "download-quality",
-                       "new-releases": "new-releases", "account-library": "account-library", "native-phone-auth": "native-phone-auth"]
-        var sources: [String: String] = [:]
-        for (name, path) in modules { sources[name] = try resource(path) }
+        // Module and runtime sources are immutable bundled resources, so read them
+        // from disk once and reuse across every single-shot runtime instance instead
+        // of re-reading all ~14 files on each call. The testing audit exports are
+        // appended to fresh copies so the cached base stays clean.
+        let base = try Self.bootstrapSources.get()
+        var sources = base.modules
         if testing { sources["app-source"]! += "\nmodule.exports.audit = { hashF13, sm3, helios, xGorgon, branchOf, playbackRequest, primaryPlaybackRequest, consumeAppPlayResponse, parseAppPlayModel, playbackDevice };" }
         if testing { sources["playback-v5"]! += "\nmodule.exports.audit = { hashF13, medusaV5, heliosV5, hgSignedPlaybackV5 };" }
         context.setObject(sources, forKeyedSubscript: "__moduleSources" as NSString)
-        context.evaluateScript(try resource("runtime"))
+        context.evaluateScript(base.runtime)
         guard context.exception == nil else { throw NativeSourceError(code: "RUNTIME_BOOTSTRAP") }
         // Native watchdog also bounds failures before JS installs its deadline.
         let timeout = DispatchWorkItem { [weak self] in self?.complete(.failure(NativeSourceError(code: "ETIMEDOUT"))) }
         timers[-1] = timeout; queue.asyncAfter(deadline: .now() + watchdogSeconds, execute: timeout)
     }
 
-    private func resource(_ path: String) throws -> String {
+    private struct BootstrapSources { let modules: [String: String]; let runtime: String }
+
+    /// The module and runtime JS sources, read from the bundle once and reused by
+    /// every runtime instance. A load failure is a build misconfiguration, so it is
+    /// cached and surfaced on each bootstrap.
+    private static let bootstrapSources: Result<BootstrapSources, any Error> = {
+        let modules = ["buffer": "buffer/index", "base64-js": "base64-js/index", "ieee754": "ieee754/index",
+                       "app-source": "app-source", "playback-device": "playback-device", "playback-recovery": "playback-recovery",
+                       "playback-signature": "playback-signature", "playback-v5": "playback-v5", "sm3": "sm3", "download-quality": "download-quality",
+                       "new-releases": "new-releases", "account-library": "account-library", "native-phone-auth": "native-phone-auth"]
+        do {
+            var sources: [String: String] = [:]
+            for (name, path) in modules { sources[name] = try loadResource(path) }
+            return .success(BootstrapSources(modules: sources, runtime: try loadResource("runtime")))
+        } catch { return .failure(error) }
+    }()
+
+    private static func loadResource(_ path: String) throws -> String {
         guard let root = Bundle.module.resourceURL?.appendingPathComponent("PlaybackAssets"),
               let source = try? String(contentsOf: root.appendingPathComponent(path + ".js"), encoding: .utf8) else { throw NativeSourceError(code: "RUNTIME_RESOURCE") }
         return source

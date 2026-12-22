@@ -535,7 +535,6 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     private var loader: AuthenticatedMediaLoader?
     private var progressiveLoader: NativeMediaAssetLoader?
     private var statusObservation: NSKeyValueObservation?
-    private var rangesObservation: NSKeyValueObservation?
     private var playbackObservation: NSKeyValueObservation?
     private var progressObserver: Any?
     private var endObserver: NSObjectProtocol?
@@ -583,7 +582,6 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
     private var qualityGeneration = UUID()
     private var pendingFormalActivation = false
     private let nextPrefetcher = NativePlaybackPrefetch()
-    private let nextEpisodeWarmer = NativeEpisodeCacheWarmer()
     private var nextPrefetchState = EpisodePrefetchState()
     private var nextPrefetchTask: Task<Void, Never>?
     private var nextPrefetchToken = UUID()
@@ -1019,13 +1017,12 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
             asset = resourceLoader.makeAsset()
         }
         let item = AVPlayerItem(asset: asset)
-        rangesObservation = item.observe(\.loadedTimeRanges, options: [.initial, .new]) { [weak self, weak item] _, _ in
-            Task { @MainActor [weak self, weak item] in
-                guard let self, let item, self.generation == requestGeneration,
-                      self.player.currentItem === item else { return }
-                self.updateBufferedRanges()
-            }
-        }
+        // The buffered bar is a display-only indicator; the 1 Hz periodic observer
+        // (updateBufferedRanges) refreshes it. A loadedTimeRanges KVO here fired many
+        // times per second while downloading (more at 2x), republishing @Published
+        // bufferedRanges and re-rendering the whole PlayerScreen body each time, so it
+        // was removed. Starvation/continuity checks read loadedTimeRanges directly and
+        // are unaffected.
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-playback-transition-diagnostics") {
             NSLog("PlayerPipeline configured preview=%d", isPreview ? 1 : 0)
@@ -1260,24 +1257,7 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
                     self.traceHealth("next opening preparation failed")
                 }
             }
-            // Behind the instant-start opening, fully download the next couple of
-            // episodes to disk so continuing to watch never rebuffers.
-            startUpcomingEpisodeCaching()
         }
-    }
-
-    /// The next up-to-N available episodes after the current one, in order.
-    private func upcomingEpisodeIDs(limit: Int) -> [String] {
-        guard let currentEpisode, let index = episodes.firstIndex(where: { $0.id == currentEpisode.id }) else { return [] }
-        return Array(episodes.dropFirst(index + 1).lazy.filter(\.isAvailable).prefix(limit).map(\.id))
-    }
-
-    private func startUpcomingEpisodeCaching() {
-        guard let native = service as? NativeCatalogService else { return }
-        let plan = upcomingEpisodeIDs(limit: 2)
-        guard !plan.isEmpty else { return }
-        let seriesID = series.id, rate = effectiveSpeed, warmer = nextEpisodeWarmer
-        Task { await warmer.warm(episodeIDs: plan, seriesID: seriesID, service: native, allowed: true, rate: rate) }
     }
 
     private func traceNextOpeningWindow(_ event: String) {
@@ -1299,8 +1279,6 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         nextPrefetchToken = UUID()
         nextPrefetchTask?.cancel()
         nextPrefetchTask = nil
-        let warmer = nextEpisodeWarmer
-        Task { await warmer.cancel() }
     }
 
     private func mediaFailure(_ error: (any Error)?) async -> (any Error)? {
@@ -1372,7 +1350,6 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
         progressObserver = nil
         statusObservation?.invalidate()
         statusObservation = nil
-        rangesObservation?.invalidate(); rangesObservation = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         if let stalledObserver { NotificationCenter.default.removeObserver(stalledObserver) }
         endObserver = nil
