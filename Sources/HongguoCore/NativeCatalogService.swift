@@ -194,30 +194,48 @@ public struct NativeCatalogService: CatalogService {
     private func loadDetail(id: String) async throws -> NativeCatalogEntry {
         try validateID(id)
         try Task.checkCancellation()
+        // Fetch the website series card and the App episode run concurrently. The
+        // website supplies the display card; the App player API (multi_video_detail)
+        // supplies the authoritative run and content_type. The website detail page
+        // is migrating to client-side rendering and increasingly fails to parse, so
+        // the reliable App run must never wait behind a doomed website request —
+        // running them together makes a cold open one round trip instead of two.
+        async let websiteTask = websiteDetailResult(id: id)
+        async let appTask = appEpisodes(id: id)
+        let website = await websiteTask
+        let app = await appTask
+        try Task.checkCancellation()
         let resolved: NativeCatalogEntry
-        do {
-            // Preferred path: scrape the website series card, then overlay the
-            // App player API's authoritative run on top of it.
-            let website = try await websiteDetail(id: id)
-            try Task.checkCancellation()
-            resolved = await Self.applyingAppEpisodes(to: website, seriesID: id)
-        } catch let error where !(error is CancellationError) {
-            // The per-series website detail page is migrating to client-side
-            // rendering: its server markup now intermittently omits the
-            // _ROUTER_DATA blob the parser needs, so a scrape that used to work
-            // throws malformedResponse on an otherwise healthy series (and a
-            // plain reload only sometimes lands on an edge that still renders it
-            // server-side). The App player API (multi_video_detail) still returns
-            // the authoritative episode run and content_type, so rebuild a minimal
-            // playable entry from it rather than failing. The series card metadata
-            // (title/cover) is the only thing lost until the website responds with
-            // SSR again. Only when the App API cannot supply the run either does
-            // the original website error stand.
-            guard let entry = await Self.appOnlyEntry(seriesID: id) else { throw error }
+        switch website {
+        case .success(let entry):
+            // Preferred path: the website card with the App run overlaid.
+            resolved = Self.applyingAppEpisodes(to: entry, app: app)
+        case .failure(let error):
+            // The website detail page could not be parsed (the client-rendering
+            // migration omits the _ROUTER_DATA blob a scrape needs, or a transient
+            // failure). Rebuild a minimal playable entry from the App run; its
+            // series card metadata (title/cover) is filled from the navigation card
+            // by the detail screen. Only when the App API cannot describe the series
+            // either does the original website error stand.
+            guard !(error is CancellationError) else { throw error }
+            guard let entry = Self.appOnlyEntry(seriesID: id, app: app) else { throw error }
             resolved = entry
         }
         await cache.store(resolved)
         return resolved
+    }
+
+    /// The App player API's episode run for this series, or nil when it cannot be
+    /// resolved. Best-effort: used to overlay or stand in for the website card.
+    private func appEpisodes(id: String) async -> AppSeriesEpisodes? {
+        try? await NativeJSRuntime().seriesEpisodes(seriesID: id)
+    }
+
+    /// websiteDetail wrapped in a Result so the concurrently fetched App run is
+    /// always awaited to completion rather than cancelled when the website throws.
+    private func websiteDetailResult(id: String) async -> Result<NativeCatalogEntry, any Error> {
+        do { return .success(try await websiteDetail(id: id)) }
+        catch { return .failure(error) }
     }
 
     /// Fetches and parses the public website detail page, retrying once on a
@@ -253,9 +271,8 @@ public struct NativeCatalogService: CatalogService {
     /// website supplies when it is reachable. Returns nil when the App API cannot
     /// describe the series, so the caller surfaces the original website error
     /// instead of serving a half-built entry.
-    static func appOnlyEntry(seriesID: String) async -> NativeCatalogEntry? {
-        guard let app = try? await NativeJSRuntime().seriesEpisodes(seriesID: seriesID),
-              !app.episodes.isEmpty else { return nil }
+    static func appOnlyEntry(seriesID: String, app: AppSeriesEpisodes?) -> NativeCatalogEntry? {
+        guard let app, !app.episodes.isEmpty else { return nil }
         let candidate = app.contentType.isEmpty ? (app.episodes.first?.contentType ?? "") : app.contentType
         guard (1...16).contains(candidate.utf8.count),
               candidate.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
@@ -271,10 +288,9 @@ public struct NativeCatalogService: CatalogService {
     /// Replaces the website's short, preview-limited episode list with the App player
     /// API's full run when it returns at least as many episodes. The website still
     /// supplies the series card, artist metadata and anonymous fallback.
-    static func applyingAppEpisodes(to entry: NativeCatalogEntry, seriesID: String) async -> NativeCatalogEntry {
+    static func applyingAppEpisodes(to entry: NativeCatalogEntry, app: AppSeriesEpisodes?) -> NativeCatalogEntry {
         let websiteCount = entry.detail.episodes.count + (entry.detail.websiteEpisodes?.count ?? 0)
-        guard let app = try? await NativeJSRuntime().seriesEpisodes(seriesID: seriesID),
-              app.episodes.count >= max(websiteCount, 1) else { return entry }
+        guard let app, app.episodes.count >= max(websiteCount, 1) else { return entry }
         let episodes = app.episodes.map { episode in
             Episode(id: episode.vid, number: episode.index,
                     title: "第 \(episode.index) 集", isAvailable: episode.available)

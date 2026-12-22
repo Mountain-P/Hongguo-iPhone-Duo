@@ -45,7 +45,19 @@ struct DetailView: View {
     @ScaledMetric(relativeTo: .body) private var episodeMinimumHeight: CGFloat = 46
     @State private var showingAllRelated = false
     private var hasCurrentSnapshot: Bool { detail != nil && lastLoadedKey == loadKey }
-    private var current: Series { hasCurrentSnapshot ? detail?.series ?? series : series }
+    private var current: Series {
+        guard hasCurrentSnapshot, let loaded = detail?.series else { return series }
+        // The App-only fallback entry (served when the website detail SSR is
+        // missing) carries an empty title/cover/description, so keep the
+        // navigation card's metadata the user already saw rather than rendering a
+        // blank hero. The loaded run still supersedes the episode list.
+        return Series(id: loaded.id,
+                      title: loaded.title.isEmpty ? series.title : loaded.title,
+                      cover: loaded.cover.isEmpty ? series.cover : loaded.cover,
+                      description: loaded.description.isEmpty ? series.description : loaded.description,
+                      badge: loaded.badge.isEmpty ? series.badge : loaded.badge,
+                      tags: loaded.tags.isEmpty ? series.tags : loaded.tags)
+    }
     private var discovery: SeriesDiscoveryMetadata? { hasCurrentSnapshot ? detail?.discovery : nil }
     private var loadKey: String { "\(series.id):\(model.revision.uuidString):\(model.downloads.scope)" }
     private var offlineStart: OfflineDownloadItem? {
