@@ -1028,7 +1028,12 @@ final class PlayerModel: ObservableObject, PlaybackRouteResource {
             NSLog("PlayerPipeline configured preview=%d", isPreview ? 1 : 0)
         }
         #endif
-        do {
+        // The video output exists only for the formal player's episode-crossfade
+        // capture (captureTransitionFrame). Preview feed cards never switch episodes,
+        // so attaching one to each card's player just forces a continuous BGRA
+        // pixel-buffer pool per visible card while scrolling the feed. Attach it only
+        // for the formal player.
+        if !isPreview {
             let output = AVPlayerItemVideoOutput(outputSettings: [
                 kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
                 kCVPixelBufferCGImageCompatibilityKey as String: true,
