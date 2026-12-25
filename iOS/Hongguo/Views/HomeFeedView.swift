@@ -166,11 +166,9 @@ struct HomeFeedView: View {
 
     private var header: some View {
         HStack(spacing: 20) {
-            if model.catalogSource == .website {
-                categoryButton("推薦", value: .realDrama)
-                categoryButton("漫劇", value: .comicDrama)
-                categoryButton("AI 短劇", value: .aiDrama)
-            } else { Text("推薦").font(.headline) }
+            categoryButton("推薦", value: .realDrama)
+            categoryButton("漫劇", value: .comicDrama)
+            categoryButton("AI 短劇", value: .aiDrama)
             Spacer(minLength: 0)
             NavigationLink { SearchView().toolbar(.visible, for: .navigationBar) } label: {
                 Image(systemName: "magnifyingglass").font(.title3).frame(width: 44, height: 44)
@@ -275,8 +273,7 @@ struct HomeFeedView: View {
         let previousIDs = reset ? Set<String>() : Set(catalogue.items.map(\.id))
         if reset { recommendationReasons = [:]; reasonScope = scope }
         do {
-            let service: any CatalogService = model.catalogSource == .website
-                ? NativeCatalogService(category: category) : try model.catalogService()
+            let service: any CatalogService = NativeCatalogService(category: category)
             await catalogue.load(service: service, reset: reset, ranking: {
                 guard key == loadKey else { return [] }
                 // Initial library loading can finish while the catalogue is on

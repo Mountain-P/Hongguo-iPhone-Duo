@@ -158,7 +158,7 @@ struct RecommendationPreviewView: View {
             applyNotInterested()
         }
         .onChange(of: networkPolicy.allowsPrefetch) { _, allowed in
-            preview.setPrefetchAllowed(model.playbackMode == .native && allowed)
+            preview.setPrefetchAllowed(allowed)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             preview.discardPrefetchCache()
@@ -382,7 +382,7 @@ struct RecommendationPreviewView: View {
                     isActive: !resizing && preview.lease?.seriesID == series.id && effectivePlaybackAllowed,
                     resumeSeconds: previewResumeSeconds(for: media),
                     handoffContext: handoffContext,
-                    allowsReadAhead: model.playbackMode == .native && networkPolicy.allowsPrefetch,
+                    allowsReadAhead: networkPolicy.allowsPrefetch,
                     topicPreferences: model.topicPreferences,
                     topicPreferencesLoading: model.topicPreferencesLoading,
                     onTopicPreference: { tag, preference in
@@ -404,7 +404,7 @@ struct RecommendationPreviewView: View {
                     onPositionSnapshot: { snapshot in
                         preview.rememberPreviewPosition(snapshot, contextID: sessionContextID)
                     },
-                    recommendationTitle: model.catalogSource == .website ? model.recommendationPreferences.category.previewTitle : "試看",
+                    recommendationTitle: model.recommendationPreferences.category.previewTitle,
                     recommendationReason: recommendationReason(for: series.id),
                     discoverySourceLabel: preview.sourceLabelByID[series.id],
                     bottomControlInset: model.isImmersivePreview ? 0 : bottomControlInset,
@@ -457,8 +457,17 @@ struct RecommendationPreviewView: View {
             Spacer()
             if preview.loadingID == series.id { ProgressView("正在準備第 1 集…").tint(.white) }
             if let error = preview.detailErrors[series.id] {
-                Text(error).font(.footnote)
-                Button("重試第一集") { preview.retry(seriesID: series.id) }.buttonStyle(.bordered)
+                switch error {
+                case .website(let firstEpisode):
+                    if let firstEpisode {
+                        Link("在紅果官網試看第 1 集", destination: firstEpisode).buttonStyle(.bordered)
+                    } else {
+                        Text("官網目前沒有列出第 1 集的試看連結。").font(.footnote)
+                    }
+                case .failed(let message):
+                    Text(message).font(.footnote)
+                    Button("重試第一集") { preview.retry(seriesID: series.id) }.buttonStyle(.bordered)
+                }
             }
             Text(series.title).font(.title3.weight(.semibold)).lineLimit(3)
             if let source = preview.sourceLabelByID[series.id] {
@@ -528,7 +537,7 @@ struct RecommendationPreviewView: View {
         }
         preview.updateRankingProfile(model.recommendationProfile, scope: model.recommendationScope)
         preview.loadInitial()
-        preview.setPrefetchAllowed(model.playbackMode == .native && networkPolicy.allowsPrefetch)
+        preview.setPrefetchAllowed(networkPolicy.allowsPrefetch)
     }
 
     private func resetFeed() {
@@ -873,11 +882,7 @@ struct RecommendationPreferencesView: View {
                         Text(category.previewTitle).tag(category)
                     }
                 }
-                .pickerStyle(.segmented).disabled(model.catalogSource != .website)
-                if model.catalogSource != .website {
-                    Text("目前片單由自訂服務提供，類型由該服務決定。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
+                .pickerStyle(.segmented)
             }
             topicSection(contextID: topicContextID)
             Section {

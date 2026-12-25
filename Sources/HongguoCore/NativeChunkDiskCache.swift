@@ -58,7 +58,7 @@ actor NativeChunkDiskCache {
 
     init(directory: URL = NativeChunkDiskCache.defaultDirectory,
          byteLimit: Int = NativeChunkDiskCache.maximumBytes,
-         freeSpaceProvider: @escaping @Sendable (URL) -> Int64? = NativeChunkDiskCache.availableCapacity,
+         freeSpaceProvider: @escaping @Sendable (URL) -> Int64? = NativeChunkDiskCache.memoizedAvailableCapacity,
          opensInBackground: Bool = false,
          prepareDirectory: @escaping @Sendable (URL) -> Int32 = NativeChunkDiskCache.prepareDirectory) {
         self.directory = directory
@@ -215,6 +215,15 @@ actor NativeChunkDiskCache {
         return (try? FileManager.default.attributesOfFileSystem(forPath: directory.path)[.systemFreeSize] as? NSNumber)?.int64Value
     }
 
+    // volumeAvailableCapacityForImportantUsage is a comparatively heavy APFS query
+    // (it accounts for purgeable space). The production cache checks free space on
+    // every store() and prefetchAvailability — i.e. once per 512 KiB chunk during a
+    // prefetch burst — so the shared instance queries through a short-TTL memo
+    // instead of hitting the syscall per chunk. Injected providers (tests) bypass
+    // this and keep their immediate, per-call semantics.
+    private static let sharedFreeSpaceMemo = FreeSpaceMemo(ttl: 1.5, query: availableCapacity)
+    static let memoizedAvailableCapacity: @Sendable (URL) -> Int64? = { sharedFreeSpaceMemo.capacity(for: $0) }
+
     static func prepareDirectory(_ directory: URL) -> Int32 {
         guard !Task.isCancelled, directory.isFileURL, !directory.path.isEmpty,
               !directory.path.contains("\0") else { return -1 }
@@ -308,5 +317,27 @@ actor NativeChunkDiskCache {
             }
             return true
         }
+    }
+}
+
+/// Short-TTL memo for the production free-space query, shared by the one `.shared`
+/// cache instance. Called synchronously from the actor; the lock guards against any
+/// future concurrent caller.
+private final class FreeSpaceMemo: @unchecked Sendable {
+    private let ttl: TimeInterval
+    private let query: @Sendable (URL) -> Int64?
+    private let lock = NSLock()
+    private var cached: (value: Int64?, at: Date)?
+
+    init(ttl: TimeInterval, query: @escaping @Sendable (URL) -> Int64?) {
+        self.ttl = ttl; self.query = query
+    }
+
+    func capacity(for url: URL) -> Int64? {
+        lock.lock(); defer { lock.unlock() }
+        if let cached, Date().timeIntervalSince(cached.at) < ttl { return cached.value }
+        let value = query(url)
+        cached = (value, Date())
+        return value
     }
 }

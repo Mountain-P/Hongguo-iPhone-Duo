@@ -53,18 +53,21 @@ final class PlaybackDiagnostics: NSObject, ObservableObject {
         MXMetricManager.shared.add(self)
     }
 
-    func begin(context: Context) -> UUID {
+    func begin(context: Context, route: PlaybackMeasurement.Route) -> UUID {
         let now = ProcessInfo.processInfo.systemUptime
         // Only the foreground player and its handoff can own a measurement.
         if active.count >= 2 {
             for id in Array(active.keys) { finish(id: id, outcome: .cancelled) }
         }
         let id = UUID()
-        active[id] = PlaybackMeasurement(id: id, context: context, startedAt: now)
+        active[id] = PlaybackMeasurement(id: id, context: context, startedAt: now, route: route)
         enableSampling(id: id)
         return id
     }
 
+    func beginLookup(id: UUID, route: PlaybackMeasurement.Route) { active[id]?.beginLookup(route: route) }
+    func recordLookup(id: UUID, attempt: PlaybackMeasurement.Lookup) { active[id]?.recordLookup(attempt) }
+    func receivedSource(id: UUID, route: PlaybackMeasurement.Route) { active[id]?.receivedSource(route: route) }
     func recordReady(id: UUID) { active[id]?.recordReady(at: ProcessInfo.processInfo.systemUptime) }
     func recordFirstFrame(id: UUID) { active[id]?.recordFirstFrame(at: ProcessInfo.processInfo.systemUptime) }
     func recordTransport(id: UUID, waiting: Bool, playing: Bool) {
@@ -99,7 +102,10 @@ final class PlaybackDiagnostics: NSObject, ObservableObject {
     func refreshResources() { sampleResources() }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(records) { defaults.set(data, forKey: Self.key) }
+        while let data = try? JSONEncoder().encode(records) {
+            if data.count <= 128 * 1024 { defaults.set(data, forKey: Self.key); return }
+            records.removeFirst()
+        }
     }
 
     private func enableSampling(id: UUID) {

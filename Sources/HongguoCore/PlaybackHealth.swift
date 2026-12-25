@@ -149,6 +149,18 @@ public struct PlaybackBufferedRange: Sendable, Equatable {
 }
 
 public enum PlaybackBufferedRanges {
+    /// Only media reachable from the current playhead contributes to the playback reserve.
+    public static func contiguousSeconds(at position: Double, in ranges: [PlaybackBufferedRange]) -> Double {
+        guard position.isFinite, position >= 0 else { return 0 }
+        var end = position
+        for range in ranges.filter({ $0.start.isFinite && $0.end.isFinite && $0.end > position && $0.end > $0.start })
+            .sorted(by: { $0.start < $1.start }) {
+            guard range.start <= end else { break }
+            end = max(end, range.end)
+        }
+        return end - position
+    }
+
     /// Work and output are limited to the first 128 ranges. Gaps remain gaps.
     public static func normalized(_ ranges: [PlaybackBufferedRange], duration: Double) -> [PlaybackBufferedRange] {
         guard duration.isFinite, duration > 0 else { return [] }

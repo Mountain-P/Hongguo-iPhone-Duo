@@ -32,6 +32,68 @@ enum NativePlaybackCheck {
                 exit(1)
             }
         }
+        if arguments.count >= 3, arguments[0] == "--danmaku" {
+            let durationMs = arguments.count >= 4 ? (Int(arguments[3]) ?? 0) : 0
+            do {
+                let started = Date()
+                let track = try await NativeDanmakuService().fetch(seriesID: arguments[1], vid: arguments[2], durationMs: durationMs)
+                let sample = track.comments.prefix(3).map { "[\($0.offsetMs)ms] \($0.text)" }.joined(separator: " | ")
+                let span = track.comments.map(\.offsetMs).max() ?? 0
+                print("danmaku=PASS count=\(track.comments.count) spanMs=\(span) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+                if !sample.isEmpty { print("sample: \(sample)") }
+                return
+            } catch {
+                print("FAIL: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+        if arguments.count == 3, arguments[0] == "--danmaku-series", let epNumber = Int(arguments[2]) {
+            do {
+                let service = NativeCatalogService(quality: quality)
+                let detail = try await service.detail(id: arguments[1])
+                guard let episode = detail.episodes.first(where: { $0.number == epNumber }) else {
+                    print("FAIL: episode \(epNumber) not found (have \(detail.episodes.count))")
+                    exit(1)
+                }
+                let started = Date()
+                let track = try await NativeDanmakuService().fetch(seriesID: arguments[1], vid: episode.id, durationMs: 0)
+                let sample = track.comments.prefix(3).map { "[\($0.offsetMs)ms] \($0.text)" }.joined(separator: " | ")
+                let span = track.comments.map(\.offsetMs).max() ?? 0
+                print("danmaku=PASS series=\(detail.series.title) ep=\(epNumber) count=\(track.comments.count) spanMs=\(span) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+                if !sample.isEmpty { print("sample: \(sample)") }
+                return
+            } catch {
+                print("FAIL: \(error.localizedDescription)")
+                exit(1)
+            }
+        }
+        if arguments.count >= 3, arguments[0] == "--comments" {
+            // --comments SERIES_ID VID [CURSOR]
+            let cursor = arguments.count >= 4 ? arguments[3] : ""
+            do {
+                let started = Date()
+                let page = try await NativeCommentService().page(seriesID: arguments[1], vid: arguments[2], cursor: cursor)
+                let sample = page.comments.prefix(3).map { "\($0.author.isEmpty ? "?" : $0.author)(\($0.likes)): \($0.text.prefix(30))" }.joined(separator: " | ")
+                print("comments=PASS count=\(page.comments.count) total=\(page.total) hasMore=\(page.hasMore) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+                if !sample.isEmpty { print("sample: \(sample)") }
+                return
+            } catch { print("FAIL: \(error.localizedDescription)"); exit(1) }
+        }
+        if arguments.count == 3, arguments[0] == "--comments-series", let epNumber = Int(arguments[2]) {
+            do {
+                let service = NativeCatalogService(quality: quality)
+                let detail = try await service.detail(id: arguments[1])
+                guard let episode = detail.episodes.first(where: { $0.number == epNumber }) else {
+                    print("FAIL: episode \(epNumber) not found (have \(detail.episodes.count))"); exit(1)
+                }
+                let started = Date()
+                let page = try await NativeCommentService().page(seriesID: arguments[1], vid: episode.id)
+                let sample = page.comments.prefix(3).map { "\($0.author.isEmpty ? "?" : $0.author)(\($0.likes)): \($0.text.prefix(30))" }.joined(separator: " | ")
+                print("comments=PASS series=\(detail.series.title) ep=\(epNumber) count=\(page.comments.count) total=\(page.total) hasMore=\(page.hasMore) elapsed=\(String(format: "%.1f", Date().timeIntervalSince(started)))s")
+                if !sample.isEmpty { print("sample: \(sample)") }
+                return
+            } catch { print("FAIL: \(error.localizedDescription)"); exit(1) }
+        }
         let seekOnly = arguments.first == "--seek"
         let startupOnly = arguments.first == "--startup" || seekOnly
         if startupOnly { arguments.removeFirst() }
@@ -46,8 +108,11 @@ enum NativePlaybackCheck {
         do {
             let service = NativeCatalogService(quality: quality)
             let detail = try await service.detail(id: arguments[0])
-            guard let episode = detail.episodes.first(where: { $0.number == number }) else { throw CatalogError.invalidID }
-            print("catalogueEpisodes=\(detail.episodes.count) selected=\(episode.number)")
+            let total = detail.reportedEpisodeCount ?? detail.episodes.count
+            print("reportedEpisodes=\(total) catalogueEpisodes=\(detail.episodes.count) websiteListed=\(detail.websiteEpisodes?.count ?? 0) requested=\(number)")
+            guard let episode = detail.episodes.first(where: { $0.number == number && $0.isAvailable }) else {
+                throw CatalogError.unavailablePlayback
+            }
             let started = Date()
             let source = try await service.playback(seriesID: detail.series.id, episodeID: episode.id, fresh: true)
             let preparedSeconds = Date().timeIntervalSince(started)

@@ -6,14 +6,6 @@ struct SettingsView: View {
     var isSetupSheet = false
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @State private var catalogSource: CatalogSource = .website
-    @State private var playbackMode: PlaybackMode = .native
-    @State private var address = ""
-    @State private var token = ""
-    @State private var status: String?
-    @State private var isConnecting = false
-    @State private var operationID = UUID()
-    @State private var connectionTask: Task<Void, Never>?
     @State private var playbackCacheBytes = 0
     @State private var isClearingPlaybackCache = false
 
@@ -23,11 +15,7 @@ struct SettingsView: View {
         Form {
             appSection
             playbackSection
-            if playbackMode == .native { playbackCacheSection }
-            if playbackMode == .bridge {
-                bridgeSection
-                catalogSection
-            }
+            playbackCacheSection
             watchingSection
             projectSection
         }
@@ -35,28 +23,7 @@ struct SettingsView: View {
         .toolbar {
             if isSetupSheet { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
-        .onAppear {
-            catalogSource = model.catalogSource
-            playbackMode = model.playbackMode
-            address = model.serverURL
-            token = model.token(for: model.serverURL)
-        }
-        .onDisappear { cancelConnection() }
         .task { playbackCacheBytes = await NativeProgressiveMedia.shared.cachedPlaybackBytes() }
-        .onChange(of: address) { _, value in
-            cancelConnection()
-            token = value == model.serverURL ? model.token(for: value) : ""
-            status = nil
-        }
-        .onChange(of: token) { _, _ in cancelConnection(); status = nil }
-        .onChange(of: catalogSource) { _, _ in cancelConnection(); status = nil }
-        .onChange(of: playbackMode) { _, value in
-            cancelConnection(); status = nil
-            if value == .native, model.playbackMode != .native {
-                model.useNativePlayback()
-                catalogSource = .website
-            }
-        }
     }
 
     private var appSection: some View {
@@ -73,44 +40,14 @@ struct SettingsView: View {
 
     private var playbackSection: some View {
     Section("播放方式") {
-        Picker("播放方式", selection: $playbackMode) {
-            ForEach(PlaybackMode.allCases) { Text($0.title).tag($0) }
-        }.disabled(isConnecting)
-        if playbackMode == .native {
-            Label("直接在 iPhone 播放", systemImage: "iphone")
-            Text("不需設定網址或啟動電腦服務。回到劇集選一集，即可開始準備影片。")
-                .font(.footnote).foregroundStyle(.secondary)
-            Picker("畫質與流量", selection: Binding(get: { model.nativePlaybackQuality },
-                                                    set: { model.setNativePlaybackQuality($0) })) {
-                ForEach(NativePlaybackQuality.allCases) { Text($0.title).tag($0) }
-            }
-            Text("下次取源時生效，不會即時切換目前影片。省流量優先選較低畫質；來源沒有較低版本時，仍使用可播放畫質。只作用於內建播放。")
-                .font(.footnote).foregroundStyle(.secondary)
-        } else {
-            Text("選用功能：連接你自行架設的相容服務。完成驗證後才會切換。")
-                .font(.footnote).foregroundStyle(.secondary)
-        }
-    }
-    }
-
-    private var bridgeSection: some View {
-    Section("自訂播放服務") {
-        TextField("https://video.example.com", text: $address)
-            .textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-            .accessibilityLabel("播放服務網址").disabled(isConnecting)
-        SecureField("服務口令（未啟用可留空）", text: $token)
-            .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(isConnecting)
-        Text("請填入本專案橋接服務的網址。其他短劇網站或 Quest 影院網址不能直接當作此服務使用。外網使用 HTTPS；區域網路可使用 HTTP。")
+        Label("直接在 iPhone 播放", systemImage: "iphone")
+        Text("影片直接在這部 iPhone 取源與播放，不需設定網址或啟動電腦服務。回到劇集選一集，即可開始準備影片。")
             .font(.footnote).foregroundStyle(.secondary)
-        Button(action: connect) {
-            HStack {
-                Text(isConnecting ? "正在驗證服務…" : "驗證並儲存播放服務")
-                Spacer()
-                if isConnecting { ProgressView() }
-            }
-        }.disabled(isConnecting || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        if let status { Text(status).font(.footnote).foregroundStyle(.secondary) }
-        Text("儲存前會確認服務協定與劇集資料。各集能否取源、播放，仍以服務的實際回應為準。口令只保存在本機鑰匙圈。")
+        Picker("畫質與流量", selection: Binding(get: { model.nativePlaybackQuality },
+                                                set: { model.setNativePlaybackQuality($0) })) {
+            ForEach(NativePlaybackQuality.allCases) { Text($0.title).tag($0) }
+        }
+        Text("下次取源時生效，不會即時切換目前影片。省流量優先選較低畫質；來源沒有較低版本時，仍使用可播放畫質。")
             .font(.footnote).foregroundStyle(.secondary)
     }
     }
@@ -131,20 +68,6 @@ struct SettingsView: View {
                 }
             }.disabled(isClearingPlaybackCache)
         }
-    }
-
-    private var catalogSection: some View {
-    Section("瀏覽目錄") {
-        Picker("目錄來源", selection: $catalogSource) {
-            ForEach(CatalogSource.allCases) { Text($0.title).tag($0) }
-        }.disabled(isConnecting)
-        Text("選擇自訂服務後，可繼續使用內建目錄找劇。播放將使用已驗證的自訂服務。")
-            .font(.footnote).foregroundStyle(.secondary)
-        Button("使用內建目錄瀏覽") {
-            catalogSource = .website
-            model.useWebsiteCatalog()
-        }.disabled(isConnecting)
-    }
     }
 
     private var watchingSection: some View {
@@ -169,7 +92,7 @@ struct SettingsView: View {
 
     private var projectSection: some View {
     Section("專案與授權") {
-        Link("hongguoTV · 原始碼與橋接協定", destination: URL(string: "https://github.com/N3urda/hongguoTV")!)
+        Link("hongguoTV · 取源與官網解析參考", destination: URL(string: "https://github.com/N3urda/hongguoTV")!)
         Link("hongguo-drama · 取源與官網解析參考", destination: URL(string: "https://github.com/jackotom/hongguo-drama")!)
         Link("hongguo-tv · 新版取源流程參考", destination: URL(string: "https://github.com/aston314/hongguo-tv")!)
         Link("hongguo-player · 功能參考", destination: URL(string: "https://github.com/yangbin1322/hongguo-player")!)
@@ -177,36 +100,5 @@ struct SettingsView: View {
         Text("本專案採 GPL-3.0。這是第三方用戶端，與紅果官方無隸屬關係。")
             .font(.footnote).foregroundStyle(.secondary)
     }
-    }
-
-    private func cancelConnection() {
-        operationID = UUID()
-        connectionTask?.cancel()
-        connectionTask = nil
-        isConnecting = false
-    }
-
-    private func connect() {
-        cancelConnection()
-        let request = UUID()
-        operationID = request
-        let draftAddress = address
-        let draftToken = token
-        let draftCatalog = catalogSource
-        isConnecting = true
-        status = nil
-        connectionTask = Task {
-            defer { if request == operationID { isConnecting = false; connectionTask = nil } }
-            do {
-                let count = try await model.connect(address: draftAddress, token: draftToken, catalogSource: draftCatalog)
-                guard request == operationID, !Task.isCancelled else { return }
-                status = "服務協定與目錄已確認，取得 \(count) 部劇集。各集播放結果仍以實際取源為準。"
-                if isSetupSheet { dismiss() }
-            } catch is CancellationError {
-                return
-            } catch {
-                if request == operationID, !Task.isCancelled { status = error.localizedDescription }
-            }
-        }
     }
 }

@@ -11,15 +11,21 @@ private actor ProgressiveBytes: NativeRangeFetching {
     var delayDuration = Duration.milliseconds(50)
     var cancellations = 0
     var failure: (any Error)?
-    init(_ bytes: Data) { self.bytes = bytes }
+    private let beforeFetch: (@Sendable () async throws -> Void)?
+    init(_ bytes: Data, beforeFetch: (@Sendable () async throws -> Void)? = nil) {
+        self.bytes = bytes; self.beforeFetch = beforeFetch
+    }
     func setChanged() { changeAfter = ranges.count }
     func setDelay(_ duration: Duration = .milliseconds(50)) { delay = true; delayDuration = duration }
     func setFailure(_ error: (any Error)?) { failure = error }
     func fetch(range: Range<Int>) async throws -> NativeRangeResponse {
         ranges.append(range)
-        if delay {
-            do { try await Task.sleep(for: delayDuration) }
-            catch { cancellations += 1; throw error }
+        do {
+            try await beforeFetch?()
+            if delay { try await Task.sleep(for: delayDuration) }
+        } catch is CancellationError {
+            cancellations += 1
+            throw CancellationError()
         }
         try Task.checkCancellation()
         if let failure { throw failure }
@@ -32,6 +38,122 @@ private actor ProgressiveBytes: NativeRangeFetching {
 struct NativeProgressiveTests {
     private func source(key: Data? = nil) -> NativeMediaSource {
         .init(url: URL(string: "https://unit.fqnovelvod.com/video.mp4")!, contentKey: key, userAgent: "Fixture", codec: "h264", quality: "1080p")
+    }
+
+    private func waitForFetch(_ count: Int, on fixture: ProgressiveBytes) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while await fixture.ranges.count < count {
+            guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @Test func foregroundReadersShareOneRetriedChunkAndDeliverTheRequestedBytesExactlyOnce() async throws {
+        let chunk = 512 * 1024
+        let payload = Data((0..<(2 * chunk)).map { UInt8(truncatingIfNeeded: $0) })
+        let fixture = streamFixture(payload: payload, samples: 1)
+        let bytes = ProgressiveBytes(fixture.data)
+        let stream = try await NativeProgressiveMedia().prepare(source: source(), fetcher: bytes)
+        let first = (chunk - 12)..<chunk, crossing = (chunk - 12)..<(chunk + 35)
+        #expect(try await stream.read(range: first) == fixture.data.subdata(in: first))
+        let before = await bytes.ranges.count
+        await bytes.setFailure(NativeMediaError.network)
+        let reader = Task { try await stream.read(range: crossing, retriesTransientReads: true) }
+        try await waitForFetch(before + 1, on: bytes)
+        let overlapping = (chunk + 5)..<(chunk + 23)
+        async let other = stream.read(range: overlapping, retriesTransientReads: true)
+        let cancelled = Task { try await stream.read(range: crossing, retriesTransientReads: true) }
+        let joinDeadline = ContinuousClock.now + .seconds(3)
+        while await stream.pendingReaderCount < 3 || !stream.transferSnapshot.isRetryingForegroundRead {
+            guard ContinuousClock.now < joinDeadline else { throw URLError(.timedOut) }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(stream.transferSnapshot.isRetryingForegroundRead)
+        #expect(stream.transferSnapshot.lastValidatedForegroundRequestStartedAt == nil)
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        await bytes.setFailure(nil)
+        let output = try await reader.value
+        let overlap = try await other
+        #expect(output == fixture.data.subdata(in: crossing))
+        #expect(overlap == fixture.data.subdata(in: overlapping))
+        #expect(!stream.transferSnapshot.isRetryingForegroundRead)
+        let onlineStart = try #require(stream.transferSnapshot.lastValidatedForegroundRequestStartedAt)
+        _ = try await stream.read(range: overlapping, retriesTransientReads: true)
+        #expect(stream.transferSnapshot.lastValidatedForegroundRequestStartedAt == onlineStart)
+        let fetched = await bytes.ranges.dropFirst(before)
+        #expect(Array(fetched) == Array(repeating: chunk..<(2 * chunk), count: 2))
+    }
+
+    @Test(arguments: [401, 403, 429])
+    func foregroundReadDoesNotRetryDeniedStatus(_ status: Int) async throws {
+        let fixture = streamFixture(payload: Data(count: 1024 * 1024), samples: 1)
+        let bytes = ProgressiveBytes(fixture.data)
+        let stream = try await NativeProgressiveMedia().prepare(source: source(), fetcher: bytes)
+        let before = await bytes.ranges.count
+        await bytes.setFailure(NativeMediaError.httpStatus(status))
+        await #expect(throws: NativeMediaError.httpStatus(status)) {
+            try await stream.read(range: 600_000..<600_017, retriesTransientReads: true)
+        }
+        #expect(await bytes.ranges.count == before + 1)
+    }
+
+    @Test func changedVersionDuringForegroundRetryStopsWithoutDeliveringTheNewBytes() async throws {
+        let fixture = streamFixture(payload: Data(count: 1024 * 1024), samples: 1)
+        let bytes = ProgressiveBytes(fixture.data)
+        let stream = try await NativeProgressiveMedia().prepare(source: source(), fetcher: bytes)
+        let before = await bytes.ranges.count
+        await bytes.setFailure(NativeMediaError.network)
+        let reader = Task { try await stream.read(range: 600_000..<600_017, retriesTransientReads: true) }
+        try await waitForFetch(before + 1, on: bytes)
+        await bytes.setChanged()
+        await bytes.setFailure(nil)
+        await #expect(throws: NativeProgressiveError.changedSource) { try await reader.value }
+        #expect(await bytes.ranges.count == before + 2)
+    }
+
+    @Test func cancellingLastForegroundWaiterStopsScheduledRetry() async throws {
+        let fixture = streamFixture(payload: Data(count: 1024 * 1024), samples: 1)
+        let bytes = ProgressiveBytes(fixture.data)
+        let stream = try await NativeProgressiveMedia().prepare(source: source(), fetcher: bytes)
+        let before = await bytes.ranges.count
+        await bytes.setFailure(NativeMediaError.network)
+        let reader = Task { try await stream.read(range: 600_000..<600_017, retriesTransientReads: true) }
+        try await waitForFetch(before + 1, on: bytes)
+        reader.cancel()
+        await #expect(throws: CancellationError.self) { try await reader.value }
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(await bytes.ranges.count == before + 1)
+    }
+
+    @Test func persistentlyUnavailableForegroundChunkStopsAfterFourRetries() async throws {
+        let fixture = streamFixture(payload: Data(count: 1024 * 1024), samples: 1)
+        let bytes = ProgressiveBytes(fixture.data)
+        let stream = try await NativeProgressiveMedia().prepare(source: source(), fetcher: bytes)
+        let before = await bytes.ranges.count
+        await bytes.setFailure(NativeMediaError.httpStatus(503))
+        await #expect(throws: NativeMediaError.httpStatus(503)) {
+            try await stream.read(range: 600_000..<600_017, retriesTransientReads: true)
+        }
+        #expect(await bytes.ranges.count == before + 5)
+    }
+
+    @Test func foregroundRetryDeadlineAlsoCancelsASlowNetworkAttempt() async throws {
+        let fixture = streamFixture(payload: Data(count: 1024 * 1024), samples: 1)
+        let bytes = ProgressiveBytes(fixture.data)
+        let stream = try await NativeProgressiveMedia().prepare(source: source(), fetcher: bytes)
+        let before = await bytes.ranges.count
+        await bytes.setFailure(NativeMediaError.network)
+        let start = ContinuousClock.now
+        let reader = Task { try await stream.read(range: 600_000..<600_017, retriesTransientReads: true) }
+        try await waitForFetch(before + 1, on: bytes)
+        await bytes.setDelay(.seconds(60))
+        await #expect(throws: NativeMediaError.network) { try await reader.value }
+        let elapsed = start.duration(to: .now)
+        #expect(elapsed >= .seconds(8))
+        #expect(elapsed < .seconds(12))
+        #expect(await bytes.cancellations == 1)
+        #expect(await bytes.ranges.count == before + 2)
     }
 
     @Test(arguments: [false, true])
@@ -401,21 +523,37 @@ private final class ProgressiveClock: @unchecked Sendable {
 
 }
 
+/// A single waiting task, released by either a test event or task-group cancellation.
+private struct RecoveryRaceGate: Sendable {
+    private let signal = AsyncStream<Void>.makeStream()
+    func open() { signal.continuation.yield(()); signal.continuation.finish() }
+    func wait() async throws {
+        var events = signal.stream.makeAsyncIterator()
+        guard await events.next() != nil else { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+}
+
 struct NativeRecoveryRaceTests {
     private func source() -> NativeMediaSource {
-        .init(url: URL(string: "https://unit.fqnovelvod.com/video.mp4")!, contentKey: nil, userAgent: "Fixture", codec: "h264", quality: "1080p")
+        .init(url: URL(string: "https://race-backup.fqnovelvod.com/video.mp4")!, contentKey: nil, userAgent: "Fixture", codec: "h264", quality: "1080p")
     }
-    @Test func recoveryRacesBoundedIndependentStreamsAndCancelsTheSlowLoser() async throws {
-        let firstBytes = ProgressiveBytes(streamFixture(payload: Data(repeating: 0x11, count: 400_000), samples: 1).data)
+    @Test(arguments: [false, true])
+    func foregroundRacesBoundedIndependentStreamsAndCancelsTheSlowLoser(fresh: Bool) async throws {
+        let primaryStarted = RecoveryRaceGate(), holdPrimary = RecoveryRaceGate()
+        let firstBytes = ProgressiveBytes(streamFixture(payload: Data(repeating: 0x11, count: 400_000), samples: 1).data) {
+            primaryStarted.open()
+            try await holdPrimary.wait()
+        }
         let fastFixture = streamFixture(payload: Data(repeating: 0x22, count: 400_000), samples: 1)
         let fastBytes = ProgressiveBytes(fastFixture.data)
-        await firstBytes.setDelay(.seconds(5))
         let backup = source()
-        let primary = NativeMediaSource(url: URL(string: "https://slow.qznovelvod.com/file.mp4")!,
+        let primary = NativeMediaSource(url: URL(string: "https://race-delayed.qznovelvod.com/file.mp4")!,
             contentKey: nil, userAgent: "Fixture", codec: "h264", quality: "1080p", alternateSources: [backup])
-        let media = NativeProgressiveMedia(makeFetcher: { $0.url == primary.url ? firstBytes : fastBytes })
+        let media = NativeProgressiveMedia(waitForAlternate: { try await primaryStarted.wait() },
+                                          makeFetcher: { $0.url == primary.url ? firstBytes : fastBytes })
         let stream = try await PlaybackTransferContext.$raceAlternates.withValue(true) {
-            try await media.preparePlayback(source: primary, episodeID: "123", fresh: true)
+            try await media.preparePlayback(source: primary, episodeID: "123", fresh: fresh)
         }
         #expect(try await stream.read(range: 0..<fastFixture.data.count) == fastFixture.data)
         #expect(await firstBytes.cancellations == 1)
@@ -432,18 +570,25 @@ struct NativeRecoveryRaceTests {
     }
 
     @Test func recoveryRaceDoesNotRetryAnExplicitProviderDenial() async throws {
-        let bytes = ProgressiveBytes(streamFixture(payload: Data([1,2,3]), samples: 1).data)
+        let alternateWaiting = RecoveryRaceGate(), releaseAlternate = RecoveryRaceGate()
+        let fixture = streamFixture(payload: Data([1,2,3]), samples: 1)
+        let bytes = ProgressiveBytes(fixture.data) { try await alternateWaiting.wait() }
+        let backupBytes = ProgressiveBytes(fixture.data)
         await bytes.setFailure(CatalogError.httpStatus(403))
         let backup = source()
-        let primary = NativeMediaSource(url: URL(string: "https://denied.qznovelvod.com/file.mp4")!,
+        let primary = NativeMediaSource(url: URL(string: "https://race-denial.qznovelvod.com/file.mp4")!,
             contentKey: nil, userAgent: "Fixture", codec: "h264", quality: "1080p", alternateSources: [backup])
-        let media = NativeProgressiveMedia(makeFetcher: { _ in bytes })
+        let media = NativeProgressiveMedia(waitForAlternate: {
+            alternateWaiting.open()
+            try await releaseAlternate.wait()
+        }, makeFetcher: { $0.url == primary.url ? bytes : backupBytes })
         await #expect(throws: CatalogError.httpStatus(403)) {
             try await PlaybackTransferContext.$raceAlternates.withValue(true) {
                 try await media.preparePlayback(source: primary, episodeID: "123", fresh: true)
             }
         }
         #expect(await bytes.ranges.count == 1)
+        #expect(await backupBytes.ranges.isEmpty)
     }
 
 }

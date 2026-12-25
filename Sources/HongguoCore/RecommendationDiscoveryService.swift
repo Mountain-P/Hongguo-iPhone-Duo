@@ -118,6 +118,7 @@ public actor RecommendationDiscoveryService: CatalogService, RecommendationProve
             main.append(contentsOf: primary.items.filter { !localSeen.contains($0.id) && bufferedIDs.insert($0.id).inserted })
         }
         guard main.count <= 200 else { throw CatalogError.responseTooLarge }
+        if page == 1 { main.shuffle() }
         let primaryHasMore = inputs.base.map { $0.hasMore && nextBasePage < 100 } ?? baseHasMore
         var side = inputs.supplemental ?? supplemental
         side.removeAll { localSeen.contains($0.series.id) || bufferedIDs.contains($0.series.id) }
