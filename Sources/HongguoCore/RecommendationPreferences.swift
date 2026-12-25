@@ -8,7 +8,7 @@ public struct RecommendationPreferences: Codable, Equatable, Sendable {
     public private(set) var notInterestedIDs: [String]
     public private(set) var previewedIDs: [String]
 
-    public init(category: DirectWebService.Category = .realDrama, skipsPreviewed: Bool = false) {
+    public init(category: DirectWebService.Category = .realDrama, skipsPreviewed: Bool = true) {
         self.category = category; self.skipsPreviewed = skipsPreviewed
         notInterestedIDs = []; previewedIDs = []
     }
@@ -65,7 +65,7 @@ public struct RecommendationPreferences: Codable, Equatable, Sendable {
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         category = try values.decodeIfPresent(DirectWebService.Category.self, forKey: .category) ?? .realDrama
-        skipsPreviewed = try values.decodeIfPresent(Bool.self, forKey: .skipsPreviewed) ?? false
+        skipsPreviewed = try values.decodeIfPresent(Bool.self, forKey: .skipsPreviewed) ?? true
         notInterestedIDs = try Self.normalized(values.decodeIfPresent([String].self, forKey: .notInterestedIDs) ?? [])
         previewedIDs = try Self.normalized(values.decodeIfPresent([String].self, forKey: .previewedIDs) ?? [])
     }

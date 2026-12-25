@@ -83,6 +83,15 @@ final class AppModel: ObservableObject {
             guard data.count <= 256 * 1024 else { return nil as RecommendationPreferences? }
             return try? JSONDecoder().decode(RecommendationPreferences.self, from: data)
         } ?? .init()
+        if !UserDefaults.standard.bool(forKey: "recommendationPreferences.skipsMigrated") {
+            UserDefaults.standard.set(true, forKey: "recommendationPreferences.skipsMigrated")
+            if !recommendationPreferences.skipsPreviewed {
+                recommendationPreferences.skipsPreviewed = true
+                if let data = try? JSONEncoder().encode(recommendationPreferences) {
+                    UserDefaults.standard.set(data, forKey: "recommendationPreferences.v1")
+                }
+            }
+        }
         libraryObservation = library.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
         // This publisher supplies the incoming owner before the controller updates its property.
         // Clear the previous owner's choices synchronously, then load the captured new scope.
